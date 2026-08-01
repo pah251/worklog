@@ -16,7 +16,9 @@ Use `ratatui`, `crossterm`, `chrono`, `csv`, `serde`, `toml`, `directories`, and
   - Log the interval from the previous boundary through the command time as a break.
   - Do not assign the interval to a project.
   - Move the automatic boundary to the command time so the next work entry starts after the break.
-- In manual mode, show project, start, end, and description fields. Tab advances fields; Shift+Tab cycles projects. Default start to the preceding entry’s end.
+- In manual mode, show project, start, end, and description fields without requiring `/start`. Tab advances fields; Shift+Tab cycles projects and Ctrl+Shift+Tab cycles backward. Default start to the latest boundary and end to one hour later; `/resettime` restores those defaults.
+- Edit every text field at a movable insert cursor using arrow, Home, End, Backspace, and Delete keys. Time fields display the required `HH:MM` format and insert the colon while typing an empty value.
+- Assign a stable display color to each project in totals and entry rows.
 - Reject zero-length, reversed, future, or overlapping intervals.
 - Commands:
   - `/mode auto|manual`
@@ -25,6 +27,7 @@ Use `ratatui`, `crossterm`, `chrono`, `csv`, `serde`, `toml`, `directories`, and
   - `/digest day|week|month [YYYY-MM-DD]`
   - `/translate day|week|month [YYYY-MM-DD]`
   - `/breaktime`
+  - `/resettime`
   - `/undo`
   - `/end`
   - `/help`
@@ -62,7 +65,8 @@ Digests will show work totals per project, overall worked time, and break time s
 
 ## Assumptions
 
-- One workday can be active at a time, and logging requires `/start`.
+- One automatically timed workday can be active at a time. Automatic logging and breaks require `/start`; manual entries do not.
+- Manual entries may use times later than the current system clock, but must remain within one date and may not overlap existing entries.
 - All timestamps use the machine’s local timezone and minute precision.
 - Weeks begin on Monday.
 - `/breaktime` must be entered after returning; forgetting it requires correcting the records through undo/manual entry.

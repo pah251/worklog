@@ -15,6 +15,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap},
 };
+use unicode_width::UnicodeWidthStr;
 
 use crate::{
     app::{App, ManualField},
@@ -76,7 +77,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
     }
 
     let result = match code {
-        KeyCode::BackTab => app.cycle_project(),
+        KeyCode::BackTab => app.cycle_project(modifiers.contains(KeyModifiers::CONTROL)),
         KeyCode::Tab if app.config.mode == Mode::Manual => {
             app.advance_manual_field();
             Ok(())
@@ -91,18 +92,39 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
         }
         KeyCode::Enter => app.submit(),
         KeyCode::Backspace => {
-            app.active_input_mut().pop();
+            app.backspace();
+            Ok(())
+        }
+        KeyCode::Delete => {
+            app.delete();
+            Ok(())
+        }
+        KeyCode::Left => {
+            app.move_cursor_left();
+            Ok(())
+        }
+        KeyCode::Right => {
+            app.move_cursor_right();
+            Ok(())
+        }
+        KeyCode::Home => {
+            app.move_cursor_home();
+            Ok(())
+        }
+        KeyCode::End => {
+            app.move_cursor_end();
             Ok(())
         }
         KeyCode::Esc => {
             app.input.clear();
+            app.input_cursor = 0;
             app.status = "Input cleared".into();
             Ok(())
         }
         KeyCode::Char(character)
             if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
         {
-            app.active_input_mut().push(character);
+            app.insert_character(character);
             Ok(())
         }
         _ => Ok(()),
@@ -143,11 +165,11 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
         ])
         .split(frame.area());
 
-    let active = app
-        .state
-        .active_day
-        .map(|_| "ACTIVE")
-        .unwrap_or("NOT STARTED");
+    let active = match (app.state.active_day, app.state.day_started_at) {
+        (Some(_), Some(start)) => format!("ACTIVE {}", start.format("%H:%M")),
+        (Some(_), None) => "ACTIVE".into(),
+        _ => "NOT STARTED".into(),
+    };
     let header = Paragraph::new(Line::from(vec![
         Span::styled(
             format!("{} — worklog", app.config.company_name),
@@ -183,9 +205,12 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                 format_duration(*totals.get(code.as_str()).unwrap_or(&0))
             ),
             if code == app.config.selected_code() {
-                Style::default().fg(Color::Black).bg(Color::Cyan)
-            } else {
                 Style::default()
+                    .fg(Color::Black)
+                    .bg(project_color(code))
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(project_color(code))
             },
         ));
     }
@@ -219,7 +244,10 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                 entry.end_at.hour(),
                 entry.end_at.minute()
             )),
-            Cell::from(project),
+            Cell::from(project).style(match entry.entry_type {
+                EntryType::Work => Style::default().fg(project_color(project)),
+                EntryType::Break => Style::default().fg(Color::Yellow),
+            }),
             Cell::from(format!("{}m", entry.duration_minutes)),
             Cell::from(description),
         ])
@@ -252,6 +280,13 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                     .border_style(Style::default().fg(Color::Cyan)),
             );
             frame.render_widget(input, areas[3]);
+            let cursor_x = areas[3].x
+                + 1
+                + u16::try_from(cursor_width(&app.input, app.active_cursor())).unwrap_or(u16::MAX);
+            frame.set_cursor_position((
+                cursor_x.min(areas[3].right().saturating_sub(2)),
+                areas[3].y + 1,
+            ));
         }
         Mode::Manual => draw_manual_input(frame, app, areas[3]),
     }
@@ -261,7 +296,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
             &app.status,
             Style::default().fg(Color::Yellow),
         )),
-        Line::from("Shift+Tab project  |  Tab field  |  Enter log  |  /help commands"),
+        Line::from("Shift+Tab project  |  Ctrl+Shift+Tab reverse  |  Arrows move  |  /help"),
     ]);
     frame.render_widget(footer, areas[4]);
 }
@@ -278,8 +313,8 @@ fn draw_manual_input(frame: &mut ratatui::Frame<'_>, app: &App, area: ratatui::l
         .split(area);
     let values = [
         ("Project", app.config.selected_code()),
-        ("Start", app.manual_start.as_str()),
-        ("End", app.manual_end.as_str()),
+        ("Start HH:MM", app.manual_start.as_str()),
+        ("End HH:MM", app.manual_end.as_str()),
         ("Description", app.input.as_str()),
     ];
     for (index, (title, value)) in values.into_iter().enumerate() {
@@ -301,4 +336,47 @@ fn draw_manual_input(frame: &mut ratatui::Frame<'_>, app: &App, area: ratatui::l
             fields[index],
         );
     }
+    let field_index = match app.manual_field {
+        ManualField::Start => 1,
+        ManualField::End => 2,
+        ManualField::Description => 3,
+    };
+    let text = match app.manual_field {
+        ManualField::Start => &app.manual_start,
+        ManualField::End => &app.manual_end,
+        ManualField::Description => &app.input,
+    };
+    let cursor_x = fields[field_index].x
+        + 1
+        + u16::try_from(cursor_width(text, app.active_cursor())).unwrap_or(u16::MAX);
+    frame.set_cursor_position((
+        cursor_x.min(fields[field_index].right().saturating_sub(2)),
+        fields[field_index].y + 1,
+    ));
+}
+
+fn cursor_width(text: &str, character_index: usize) -> usize {
+    let byte_index = text
+        .char_indices()
+        .nth(character_index)
+        .map(|(index, _)| index)
+        .unwrap_or(text.len());
+    UnicodeWidthStr::width(&text[..byte_index])
+}
+
+fn project_color(code: &str) -> Color {
+    const COLORS: [Color; 8] = [
+        Color::Cyan,
+        Color::Green,
+        Color::Magenta,
+        Color::Blue,
+        Color::LightCyan,
+        Color::LightGreen,
+        Color::LightMagenta,
+        Color::LightBlue,
+    ];
+    let hash = code.bytes().fold(0usize, |value, byte| {
+        value.wrapping_mul(31).wrapping_add(byte as usize)
+    });
+    COLORS[hash % COLORS.len()]
 }

@@ -29,8 +29,11 @@ pub struct App {
     pub state: WorkState,
     pub entries: Vec<Entry>,
     pub input: String,
+    pub input_cursor: usize,
     pub manual_start: String,
+    pub manual_start_cursor: usize,
     pub manual_end: String,
+    pub manual_end_cursor: usize,
     pub manual_field: ManualField,
     pub status: String,
     pub report: Option<String>,
@@ -49,8 +52,11 @@ impl App {
             state,
             entries,
             input: String::new(),
+            input_cursor: 0,
             manual_start: String::new(),
+            manual_start_cursor: 0,
             manual_end: String::new(),
+            manual_end_cursor: 0,
             manual_field: ManualField::Description,
             status: "Type /start to begin the day; /help lists commands".into(),
             report: None,
@@ -69,15 +75,22 @@ impl App {
         save_config(&self.paths.config, &self.config)
     }
 
-    pub fn cycle_project(&mut self) -> Result<()> {
-        self.config.selected_project =
-            (self.config.selected_project + 1) % self.config.project_codes.len();
+    pub fn cycle_project(&mut self, backwards: bool) -> Result<()> {
+        let count = self.config.project_codes.len();
+        self.config.selected_project = if backwards {
+            (self.config.selected_project + count - 1) % count
+        } else {
+            (self.config.selected_project + 1) % count
+        };
         self.persist_config()?;
         self.status = format!("Selected project {}", self.config.selected_code());
         Ok(())
     }
 
     pub fn advance_manual_field(&mut self) {
+        if self.manual_field == ManualField::Start {
+            self.refresh_end_default();
+        }
         self.manual_field = match self.manual_field {
             ManualField::Start => ManualField::End,
             ManualField::End => ManualField::Description,
@@ -85,20 +98,75 @@ impl App {
         };
     }
 
-    pub fn active_input_mut(&mut self) -> &mut String {
+    pub fn insert_character(&mut self, character: char) {
+        let is_time = self.config.mode == Mode::Manual
+            && matches!(self.manual_field, ManualField::Start | ManualField::End);
+        if is_time && !character.is_ascii_digit() && character != ':' {
+            return;
+        }
+        let (text, cursor) = self.active_editor_mut();
+        insert_at_cursor(text, cursor, character);
+        if is_time {
+            auto_insert_time_colon(text, cursor);
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        let (text, cursor) = self.active_editor_mut();
+        remove_before_cursor(text, cursor);
+    }
+
+    pub fn delete(&mut self) {
+        let (text, cursor) = self.active_editor_mut();
+        remove_at_cursor(text, cursor);
+    }
+
+    pub fn move_cursor_left(&mut self) {
+        let (_, cursor) = self.active_editor_mut();
+        *cursor = cursor.saturating_sub(1);
+    }
+
+    pub fn move_cursor_right(&mut self) {
+        let (text, cursor) = self.active_editor_mut();
+        *cursor = (*cursor + 1).min(text.chars().count());
+    }
+
+    pub fn move_cursor_home(&mut self) {
+        let (_, cursor) = self.active_editor_mut();
+        *cursor = 0;
+    }
+
+    pub fn move_cursor_end(&mut self) {
+        let (text, cursor) = self.active_editor_mut();
+        *cursor = text.chars().count();
+    }
+
+    pub fn active_cursor(&self) -> usize {
         if self.config.mode == Mode::Auto {
-            return &mut self.input;
+            return self.input_cursor;
         }
         match self.manual_field {
-            ManualField::Start => &mut self.manual_start,
-            ManualField::End => &mut self.manual_end,
-            ManualField::Description => &mut self.input,
+            ManualField::Start => self.manual_start_cursor,
+            ManualField::End => self.manual_end_cursor,
+            ManualField::Description => self.input_cursor,
+        }
+    }
+
+    fn active_editor_mut(&mut self) -> (&mut String, &mut usize) {
+        if self.config.mode == Mode::Auto {
+            return (&mut self.input, &mut self.input_cursor);
+        }
+        match self.manual_field {
+            ManualField::Start => (&mut self.manual_start, &mut self.manual_start_cursor),
+            ManualField::End => (&mut self.manual_end, &mut self.manual_end_cursor),
+            ManualField::Description => (&mut self.input, &mut self.input_cursor),
         }
     }
 
     pub fn submit(&mut self) -> Result<()> {
         if self.input.starts_with('/') {
             let command = std::mem::take(&mut self.input);
+            self.input_cursor = 0;
             return self.execute_command(command.trim());
         }
         match self.config.mode {
@@ -134,6 +202,10 @@ impl App {
             ["/translate", period] => self.create_translation_prompt(period, None),
             ["/translate", period, date] => self.create_translation_prompt(period, Some(date)),
             ["/undo"] => self.request_undo(),
+            ["/resettime"] => {
+                self.reset_manual_times();
+                Ok(())
+            }
             ["/end"] => self.request_end(),
             ["/help"] => {
                 self.report = Some(help_text().into());
@@ -168,7 +240,7 @@ impl App {
         }
         let start = self.require_boundary()?;
         let end = now_minute();
-        self.validate_interval(start, end)?;
+        self.validate_interval(start, end, true)?;
         let entry = Entry::new_work(
             self.next_id(end),
             start,
@@ -180,23 +252,21 @@ impl App {
         self.state.boundary = Some(end);
         save_state(&self.paths.state, &self.state)?;
         self.input.clear();
+        self.input_cursor = 0;
         self.prepare_manual_fields();
         self.status = format!("Logged {} minutes", (end - start).num_minutes());
         Ok(())
     }
 
     fn log_manual(&mut self) -> Result<()> {
-        let day = self.require_active_day()?;
+        let day = Local::now().date_naive();
         let description = self.input.trim();
         if description.is_empty() {
             bail!("description cannot be empty");
         }
         let start = local_time(day, &self.manual_start)?;
         let end = local_time(day, &self.manual_end)?;
-        if start < self.require_boundary()? {
-            bail!("manual start cannot precede the current timing boundary");
-        }
-        self.validate_interval(start, end)?;
+        self.validate_interval(start, end, false)?;
         let entry = Entry::new_work(
             self.next_id(end),
             start,
@@ -205,11 +275,15 @@ impl App {
             description.to_owned(),
         );
         self.add_entry(entry)?;
-        self.state.boundary = Some(end);
-        save_state(&self.paths.state, &self.state)?;
+        if self.state.active_day == Some(day) {
+            self.state.boundary = Some(end);
+            save_state(&self.paths.state, &self.state)?;
+        }
         self.input.clear();
+        self.input_cursor = 0;
         self.manual_start = end.format("%H:%M").to_string();
-        self.manual_end.clear();
+        self.manual_start_cursor = self.manual_start.len();
+        self.refresh_end_default();
         self.manual_field = ManualField::End;
         self.status = format!("Logged {} minutes", (end - start).num_minutes());
         Ok(())
@@ -218,7 +292,7 @@ impl App {
     fn log_break(&mut self) -> Result<()> {
         let start = self.require_boundary()?;
         let end = now_minute();
-        self.validate_interval(start, end)?;
+        self.validate_interval(start, end, true)?;
         let entry = Entry::new_break(self.next_id(end), start, end);
         self.add_entry(entry)?;
         self.state.boundary = Some(end);
@@ -302,7 +376,10 @@ impl App {
     }
 
     fn request_undo(&mut self) -> Result<()> {
-        let day = self.require_active_day()?;
+        let day = self
+            .state
+            .active_day
+            .unwrap_or_else(|| Local::now().date_naive());
         if !self
             .entries
             .iter()
@@ -316,7 +393,10 @@ impl App {
     }
 
     fn perform_undo(&mut self) -> Result<()> {
-        let day = self.require_active_day()?;
+        let day = self
+            .state
+            .active_day
+            .unwrap_or_else(|| Local::now().date_naive());
         let index = self
             .entries
             .iter()
@@ -364,15 +444,15 @@ impl App {
         &self,
         start: DateTime<FixedOffset>,
         end: DateTime<FixedOffset>,
+        enforce_clock: bool,
     ) -> Result<()> {
-        let day = self.require_active_day()?;
-        if start.date_naive() != day || end.date_naive() != day {
-            bail!("entries must remain within the active day");
+        if start.date_naive() != end.date_naive() {
+            bail!("entries must remain within one day");
         }
         if end <= start {
             bail!("end time must be later than start time");
         }
-        if end > now_minute() {
+        if enforce_clock && end > now_minute() {
             bail!("end time cannot be in the future");
         }
         if overlaps(&self.entries, start, end) {
@@ -399,10 +479,43 @@ impl App {
     }
 
     fn prepare_manual_fields(&mut self) {
-        if let Some(boundary) = self.state.boundary {
-            self.manual_start = boundary.format("%H:%M").to_string();
-            self.manual_field = ManualField::End;
-        }
+        let status = self.status.clone();
+        self.reset_manual_times();
+        self.status = status;
+    }
+
+    fn reset_manual_times(&mut self) {
+        let start = self.default_manual_start();
+        self.manual_start = start.format("%H:%M").to_string();
+        self.manual_start_cursor = self.manual_start.chars().count();
+        self.refresh_end_default();
+        self.manual_field = ManualField::Start;
+        self.status = format!("Manual start reset to {}", self.manual_start);
+    }
+
+    fn default_manual_start(&self) -> DateTime<FixedOffset> {
+        let today = Local::now().date_naive();
+        self.state
+            .boundary
+            .filter(|boundary| boundary.date_naive() == today)
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .filter(|entry| entry.end_at.date_naive() == today)
+                    .map(|entry| entry.end_at)
+                    .max()
+            })
+            .unwrap_or_else(now_minute)
+    }
+
+    fn refresh_end_default(&mut self) {
+        let Ok(start) = NaiveTime::parse_from_str(self.manual_start.trim(), "%H:%M") else {
+            return;
+        };
+        let end_minutes =
+            (i64::from(start.hour()) * 60 + i64::from(start.minute()) + 60).min(23 * 60 + 59);
+        self.manual_end = format!("{:02}:{:02}", end_minutes / 60, end_minutes % 60);
+        self.manual_end_cursor = self.manual_end.chars().count();
     }
 
     pub fn today_entries(&self) -> Vec<&Entry> {
@@ -457,12 +570,51 @@ fn parse_period(period: &str, date: Option<&str>) -> Result<(PeriodKind, NaiveDa
 }
 
 fn help_text() -> &'static str {
-    "# Commands\n\n/start — begin the day\n/breaktime — log elapsed time as a break when returning\n/mode auto|manual — choose entry mode\n/project add|remove CODE — manage projects\n/digest day|week|month [YYYY-MM-DD] — show and save a digest\n/translate day|week|month [YYYY-MM-DD] — export an LNDM prompt\n/undo — remove today's last entry\n/end — end the day\n/quit — exit\n\nShift+Tab cycles projects. Tab moves between manual fields. Esc closes this view."
+    "# Commands\n\n/start — begin automatic timing\n/breaktime — log elapsed time as a break when returning\n/mode auto|manual — choose entry mode\n/resettime — reset manual start to the latest boundary\n/project add|remove CODE — manage projects\n/digest day|week|month [YYYY-MM-DD] — show and save a digest\n/translate day|week|month [YYYY-MM-DD] — export an LNDM prompt\n/undo — remove today's last entry\n/end — end automatic timing\n/quit — exit\n\nShift+Tab cycles projects; Ctrl+Shift+Tab reverses. Tab moves between manual fields. Arrow/Home/End keys move the cursor. Esc closes this view."
+}
+
+fn byte_index(text: &str, character_index: usize) -> usize {
+    text.char_indices()
+        .nth(character_index)
+        .map(|(index, _)| index)
+        .unwrap_or(text.len())
+}
+
+fn insert_at_cursor(text: &mut String, cursor: &mut usize, character: char) {
+    let index = byte_index(text, *cursor);
+    text.insert(index, character);
+    *cursor += 1;
+}
+
+fn remove_before_cursor(text: &mut String, cursor: &mut usize) {
+    if *cursor == 0 {
+        return;
+    }
+    let start = byte_index(text, *cursor - 1);
+    let end = byte_index(text, *cursor);
+    text.replace_range(start..end, "");
+    *cursor -= 1;
+}
+
+fn remove_at_cursor(text: &mut String, cursor: &mut usize) {
+    if *cursor >= text.chars().count() {
+        return;
+    }
+    let start = byte_index(text, *cursor);
+    let end = byte_index(text, *cursor + 1);
+    text.replace_range(start..end, "");
+}
+
+fn auto_insert_time_colon(text: &mut String, cursor: &mut usize) {
+    if !text.contains(':') && text.len() == 2 && text.chars().all(|value| value.is_ascii_digit()) {
+        text.push(':');
+        *cursor += 1;
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use chrono::Duration;
+    use chrono::{DateTime, Duration};
     use tempfile::tempdir;
 
     use super::*;
@@ -506,5 +658,51 @@ mod tests {
         assert!(app.entries.is_empty());
         assert_eq!(app.state.boundary, Some(boundary));
         assert!(load_entries(&app.paths.entries).unwrap().is_empty());
+    }
+
+    #[test]
+    fn manual_validation_allows_future_intervals() {
+        let directory = tempdir().unwrap();
+        let paths = Paths::at(directory.path().to_path_buf());
+        paths.initialize().unwrap();
+        let config = Config {
+            company_name: "Example".into(),
+            project_codes: vec!["A".into()],
+            selected_project: 0,
+            mode: Mode::Manual,
+        };
+        let app = App::load(paths, config).unwrap();
+        let start = DateTime::parse_from_rfc3339("2030-01-01T09:00:00+09:00").unwrap();
+        let end = DateTime::parse_from_rfc3339("2030-01-01T10:00:00+09:00").unwrap();
+        assert!(app.validate_interval(start, end, false).is_ok());
+        assert!(app.validate_interval(start, end, true).is_err());
+    }
+
+    #[test]
+    fn manual_end_defaults_to_one_hour_after_start() {
+        let directory = tempdir().unwrap();
+        let paths = Paths::at(directory.path().to_path_buf());
+        paths.initialize().unwrap();
+        let config = Config {
+            company_name: "Example".into(),
+            project_codes: vec!["A".into()],
+            selected_project: 0,
+            mode: Mode::Manual,
+        };
+        let mut app = App::load(paths, config).unwrap();
+        app.manual_start = "10:15".into();
+        app.refresh_end_default();
+        assert_eq!(app.manual_end, "11:15");
+    }
+
+    #[test]
+    fn cursor_edits_unicode_text_at_character_boundaries() {
+        let mut text = "仕事".to_owned();
+        let mut cursor = 1;
+        insert_at_cursor(&mut text, &mut cursor, 'の');
+        assert_eq!(text, "仕の事");
+        remove_before_cursor(&mut text, &mut cursor);
+        assert_eq!(text, "仕事");
+        assert_eq!(cursor, 1);
     }
 }
