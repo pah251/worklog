@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, io, time::Duration};
 
 use anyhow::Result;
-use chrono::{Local, Timelike};
+use chrono::Timelike;
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     execute,
@@ -175,19 +175,15 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
             format!("{} — worklog", app.config.company_name),
             Style::default().add_modifier(Modifier::BOLD),
         ),
-        Span::raw(format!(
-            " — {} — {}",
-            Local::now().format("%Y-%m-%d"),
-            active
-        )),
+        Span::raw(format!(" — {} — {}", app.selected_date, active)),
     ]))
     .block(Block::default().borders(Borders::ALL));
     frame.render_widget(header, areas[0]);
 
-    let today_entries = app.today_entries();
+    let current_entries = app.current_entries();
     let mut totals: BTreeMap<&str, i64> = BTreeMap::new();
     let mut breaks = 0;
-    for entry in &today_entries {
+    for entry in &current_entries {
         match entry.entry_type {
             EntryType::Work => {
                 *totals
@@ -207,10 +203,10 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
             if code == app.config.selected_code() {
                 Style::default()
                     .fg(Color::Black)
-                    .bg(project_color(code))
+                    .bg(project_color(&app.config, code))
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(project_color(code))
+                Style::default().fg(project_color(&app.config, code))
             },
         ));
     }
@@ -220,14 +216,18 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
     ));
     frame.render_widget(
         Paragraph::new(Line::from(total_spans))
-            .block(Block::default().title(" Today ").borders(Borders::ALL))
+            .block(
+                Block::default()
+                    .title(format!(" {} ", app.selected_date))
+                    .borders(Borders::ALL),
+            )
             .wrap(Wrap { trim: true }),
         areas[1],
     );
 
     let visible_rows = usize::from(areas[2].height.saturating_sub(3));
-    let first_visible = today_entries.len().saturating_sub(visible_rows);
-    let rows = today_entries[first_visible..].iter().map(|entry| {
+    let first_visible = current_entries.len().saturating_sub(visible_rows);
+    let rows = current_entries[first_visible..].iter().map(|entry| {
         let project = match entry.entry_type {
             EntryType::Work => entry.project_code.as_deref().unwrap_or("Unknown"),
             EntryType::Break => "BREAK",
@@ -245,7 +245,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                 entry.end_at.minute()
             )),
             Cell::from(project).style(match entry.entry_type {
-                EntryType::Work => Style::default().fg(project_color(project)),
+                EntryType::Work => Style::default().fg(project_color(&app.config, project)),
                 EntryType::Break => Style::default().fg(Color::Yellow),
             }),
             Cell::from(format!("{}m", entry.duration_minutes)),
@@ -277,7 +277,9 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                         app.config.selected_code()
                     ))
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Cyan)),
+                    .border_style(
+                        Style::default().fg(project_color(&app.config, app.config.selected_code())),
+                    ),
             );
             frame.render_widget(input, areas[3]);
             let cursor_x = areas[3].x
@@ -305,22 +307,23 @@ fn draw_manual_input(frame: &mut ratatui::Frame<'_>, app: &App, area: ratatui::l
     let fields = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Length(14),
-            Constraint::Length(12),
-            Constraint::Length(12),
             Constraint::Min(20),
+            Constraint::Length(16),
+            Constraint::Length(16),
         ])
         .split(area);
     let values = [
-        ("Project", app.config.selected_code()),
-        ("Start HH:MM", app.manual_start.as_str()),
-        ("End HH:MM", app.manual_end.as_str()),
-        ("Description", app.input.as_str()),
+        (
+            format!("[{}] Manual description", app.config.selected_code()),
+            app.input.as_str(),
+        ),
+        ("Start HH:MM".to_owned(), app.manual_start.as_str()),
+        ("End HH:MM".to_owned(), app.manual_end.as_str()),
     ];
     for (index, (title, value)) in values.into_iter().enumerate() {
         let focused = matches!(
             (index, app.manual_field),
-            (1, ManualField::Start) | (2, ManualField::End) | (3, ManualField::Description)
+            (0, ManualField::Description) | (1, ManualField::Start) | (2, ManualField::End)
         );
         frame.render_widget(
             Paragraph::new(value).block(
@@ -328,7 +331,7 @@ fn draw_manual_input(frame: &mut ratatui::Frame<'_>, app: &App, area: ratatui::l
                     .title(format!(" {title} "))
                     .borders(Borders::ALL)
                     .border_style(if focused {
-                        Style::default().fg(Color::Cyan)
+                        Style::default().fg(project_color(&app.config, app.config.selected_code()))
                     } else {
                         Style::default()
                     }),
@@ -339,7 +342,7 @@ fn draw_manual_input(frame: &mut ratatui::Frame<'_>, app: &App, area: ratatui::l
     let field_index = match app.manual_field {
         ManualField::Start => 1,
         ManualField::End => 2,
-        ManualField::Description => 3,
+        ManualField::Description => 0,
     };
     let text = match app.manual_field {
         ManualField::Start => &app.manual_start,
@@ -364,16 +367,27 @@ fn cursor_width(text: &str, character_index: usize) -> usize {
     UnicodeWidthStr::width(&text[..byte_index])
 }
 
-fn project_color(code: &str) -> Color {
-    const COLORS: [Color; 8] = [
-        Color::Cyan,
-        Color::Green,
-        Color::Magenta,
-        Color::Blue,
+fn project_color(config: &crate::model::Config, code: &str) -> Color {
+    if let Some(colour) = config.project_colours.get(code) {
+        return match colour.as_str() {
+            "bright-red" => Color::LightRed,
+            "bright-yellow" => Color::LightYellow,
+            "bright-green" => Color::LightGreen,
+            "bright-cyan" => Color::LightCyan,
+            "bright-blue" => Color::LightBlue,
+            "bright-magenta" => Color::LightMagenta,
+            "white" => Color::White,
+            _ => Color::LightCyan,
+        };
+    }
+    const COLORS: [Color; 7] = [
         Color::LightCyan,
         Color::LightGreen,
         Color::LightMagenta,
         Color::LightBlue,
+        Color::LightYellow,
+        Color::LightRed,
+        Color::White,
     ];
     let hash = code.bytes().fold(0usize, |value, byte| {
         value.wrapping_mul(31).wrapping_add(byte as usize)

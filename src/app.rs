@@ -28,6 +28,7 @@ pub struct App {
     pub config: Config,
     pub state: WorkState,
     pub entries: Vec<Entry>,
+    pub selected_date: NaiveDate,
     pub input: String,
     pub input_cursor: usize,
     pub manual_start: String,
@@ -51,6 +52,7 @@ impl App {
             config,
             state,
             entries,
+            selected_date: Local::now().date_naive(),
             input: String::new(),
             input_cursor: 0,
             manual_start: String::new(),
@@ -197,6 +199,8 @@ impl App {
             ["/mode", mode] => self.set_mode(mode),
             ["/project", "add", code] => self.add_project(code),
             ["/project", "remove", code] => self.remove_project(code),
+            ["/colour", code, colour] => self.set_project_colour(code, colour),
+            ["/loaddate", date] => self.load_date(date),
             ["/digest", period] => self.create_digest(period, None),
             ["/digest", period, date] => self.create_digest(period, Some(date)),
             ["/translate", period] => self.create_translation_prompt(period, None),
@@ -224,6 +228,7 @@ impl App {
             bail!("a workday is already active");
         }
         let now = now_minute();
+        self.selected_date = now.date_naive();
         self.state.active_day = Some(now.date_naive());
         self.state.day_started_at = Some(now);
         self.state.boundary = Some(now);
@@ -239,6 +244,9 @@ impl App {
             bail!("description cannot be empty");
         }
         let start = self.require_boundary()?;
+        if self.selected_date != start.date_naive() {
+            bail!("automatic logging is available only on the active date");
+        }
         let end = now_minute();
         self.validate_interval(start, end, true)?;
         let entry = Entry::new_work(
@@ -259,7 +267,7 @@ impl App {
     }
 
     fn log_manual(&mut self) -> Result<()> {
-        let day = Local::now().date_naive();
+        let day = self.selected_date;
         let description = self.input.trim();
         if description.is_empty() {
             bail!("description cannot be empty");
@@ -267,6 +275,7 @@ impl App {
         let start = local_time(day, &self.manual_start)?;
         let end = local_time(day, &self.manual_end)?;
         self.validate_interval(start, end, false)?;
+        let gap_start = self.manual_gap_start(day);
         let entry = Entry::new_work(
             self.next_id(end),
             start,
@@ -274,7 +283,19 @@ impl App {
             self.config.selected_code().to_owned(),
             description.to_owned(),
         );
-        self.add_entry(entry)?;
+        let mut new_entries = Vec::new();
+        if let Some(gap_start) = gap_start {
+            if start < gap_start {
+                bail!("manual start cannot precede the latest entry on the loaded date");
+            }
+            if start > gap_start {
+                let mut gap = Entry::new_break(self.next_id(start), gap_start, start);
+                gap.description = "Automatic manual gap".into();
+                new_entries.push(gap);
+            }
+        }
+        new_entries.push(entry);
+        self.add_entries(new_entries)?;
         if self.state.active_day == Some(day) {
             self.state.boundary = Some(end);
             save_state(&self.paths.state, &self.state)?;
@@ -284,7 +305,7 @@ impl App {
         self.manual_start = end.format("%H:%M").to_string();
         self.manual_start_cursor = self.manual_start.len();
         self.refresh_end_default();
-        self.manual_field = ManualField::End;
+        self.manual_field = ManualField::Description;
         self.status = format!("Logged {} minutes", (end - start).num_minutes());
         Ok(())
     }
@@ -349,6 +370,7 @@ impl App {
             .position(|existing| existing == &code)
             .with_context(|| format!("project {code} does not exist"))?;
         self.config.project_codes.remove(index);
+        self.config.project_colours.remove(&code);
         self.config.selected_project = self
             .config
             .project_codes
@@ -360,8 +382,32 @@ impl App {
         Ok(())
     }
 
+    fn set_project_colour(&mut self, code: &str, colour: &str) -> Result<()> {
+        let code = normalize_code(code)?;
+        if !self.config.project_codes.contains(&code) {
+            bail!("project {code} does not exist");
+        }
+        let colour = normalize_colour(colour).context(
+            "colour must be bright-red, bright-yellow, bright-green, bright-cyan, bright-blue, bright-magenta, or white",
+        )?;
+        self.config
+            .project_colours
+            .insert(code.clone(), colour.to_owned());
+        self.persist_config()?;
+        self.status = format!("Set {code} colour to {colour}");
+        Ok(())
+    }
+
+    fn load_date(&mut self, date: &str) -> Result<()> {
+        self.selected_date = NaiveDate::parse_from_str(date, "%Y%m%d")
+            .with_context(|| format!("invalid date {date:?}; use YYYYMMDD"))?;
+        self.reset_manual_times();
+        self.status = format!("Loaded {}", self.selected_date);
+        Ok(())
+    }
+
     fn create_digest(&mut self, period: &str, date: Option<&str>) -> Result<()> {
-        let (period, anchor) = parse_period(period, date)?;
+        let (period, anchor) = parse_period(period, date, self.selected_date)?;
         let (path, text) = save_digest(&self.paths, &self.config, &self.entries, period, anchor)?;
         self.report = Some(text);
         self.status = format!("Saved {}", path.display());
@@ -369,23 +415,20 @@ impl App {
     }
 
     fn create_translation_prompt(&mut self, period: &str, date: Option<&str>) -> Result<()> {
-        let (period, anchor) = parse_period(period, date)?;
+        let (period, anchor) = parse_period(period, date, self.selected_date)?;
         let path = save_translation_prompt(&self.paths, &self.entries, period, anchor)?;
         self.status = format!("Saved translation prompt to {}", path.display());
         Ok(())
     }
 
     fn request_undo(&mut self) -> Result<()> {
-        let day = self
-            .state
-            .active_day
-            .unwrap_or_else(|| Local::now().date_naive());
+        let day = self.selected_date;
         if !self
             .entries
             .iter()
             .any(|entry| entry.start_at.date_naive() == day)
         {
-            bail!("there is no entry to undo today");
+            bail!("there is no entry to undo on the loaded date");
         }
         self.confirmation = Some(Confirmation::Undo);
         self.status = "Undo the most recent entry? (y/n)".into();
@@ -393,22 +436,30 @@ impl App {
     }
 
     fn perform_undo(&mut self) -> Result<()> {
-        let day = self
-            .state
-            .active_day
-            .unwrap_or_else(|| Local::now().date_naive());
+        let day = self.selected_date;
         let index = self
             .entries
             .iter()
             .rposition(|entry| entry.start_at.date_naive() == day)
-            .context("there is no entry to undo today")?;
-        let removed = self.entries.remove(index);
-        if let Err(error) = save_entries(&self.paths.entries, &self.entries) {
-            self.entries.insert(index, removed);
-            return Err(error);
+            .context("there is no entry to undo on the loaded date")?;
+        let removed = &self.entries[index];
+        let mut first_removed = index;
+        if removed.entry_type == crate::model::EntryType::Work
+            && index > 0
+            && self.entries[index - 1].entry_type == crate::model::EntryType::Break
+            && self.entries[index - 1].description == "Automatic manual gap"
+        {
+            first_removed -= 1;
         }
-        self.state.boundary = Some(removed.start_at);
-        save_state(&self.paths.state, &self.state)?;
+        let restored_boundary = self.entries[first_removed].start_at;
+        let mut updated = self.entries.clone();
+        updated.drain(first_removed..=index);
+        save_entries(&self.paths.entries, &updated)?;
+        self.entries = updated;
+        if self.state.active_day == Some(day) {
+            self.state.boundary = Some(restored_boundary);
+            save_state(&self.paths.state, &self.state)?;
+        }
         self.prepare_manual_fields();
         self.status = "Removed the most recent entry".into();
         Ok(())
@@ -437,6 +488,14 @@ impl App {
     fn add_entry(&mut self, entry: Entry) -> Result<()> {
         append_entry(&self.paths.entries, &entry)?;
         self.entries.push(entry);
+        Ok(())
+    }
+
+    fn add_entries(&mut self, entries: Vec<Entry>) -> Result<()> {
+        let mut updated = self.entries.clone();
+        updated.extend(entries);
+        save_entries(&self.paths.entries, &updated)?;
+        self.entries = updated;
         Ok(())
     }
 
@@ -489,23 +548,23 @@ impl App {
         self.manual_start = start.format("%H:%M").to_string();
         self.manual_start_cursor = self.manual_start.chars().count();
         self.refresh_end_default();
-        self.manual_field = ManualField::Start;
+        self.manual_field = ManualField::Description;
         self.status = format!("Manual start reset to {}", self.manual_start);
     }
 
     fn default_manual_start(&self) -> DateTime<FixedOffset> {
-        let today = Local::now().date_naive();
+        let day = self.selected_date;
         self.state
             .boundary
-            .filter(|boundary| boundary.date_naive() == today)
+            .filter(|boundary| boundary.date_naive() == day)
             .or_else(|| {
                 self.entries
                     .iter()
-                    .filter(|entry| entry.end_at.date_naive() == today)
+                    .filter(|entry| entry.end_at.date_naive() == day)
                     .map(|entry| entry.end_at)
                     .max()
             })
-            .unwrap_or_else(now_minute)
+            .unwrap_or_else(|| local_default_time(day))
     }
 
     fn refresh_end_default(&mut self) {
@@ -518,12 +577,30 @@ impl App {
         self.manual_end_cursor = self.manual_end.chars().count();
     }
 
-    pub fn today_entries(&self) -> Vec<&Entry> {
-        let today = Local::now().date_naive();
+    pub fn current_entries(&self) -> Vec<&Entry> {
         self.entries
             .iter()
-            .filter(|entry| entry.start_at.date_naive() == today)
+            .filter(|entry| entry.start_at.date_naive() == self.selected_date)
             .collect()
+    }
+
+    fn manual_gap_start(&self, day: NaiveDate) -> Option<DateTime<FixedOffset>> {
+        let latest_entry = self
+            .entries
+            .iter()
+            .filter(|entry| entry.end_at.date_naive() == day)
+            .map(|entry| entry.end_at)
+            .max();
+        let active_boundary = self
+            .state
+            .boundary
+            .filter(|boundary| boundary.date_naive() == day);
+        match (latest_entry, active_boundary) {
+            (Some(entry), Some(boundary)) => Some(entry.max(boundary)),
+            (Some(entry), None) => Some(entry),
+            (None, Some(boundary)) => Some(boundary),
+            (None, None) => None,
+        }
     }
 }
 
@@ -559,18 +636,53 @@ fn normalize_code(code: &str) -> Result<String> {
     Ok(code)
 }
 
-fn parse_period(period: &str, date: Option<&str>) -> Result<(PeriodKind, NaiveDate)> {
+fn parse_period(
+    period: &str,
+    date: Option<&str>,
+    default_date: NaiveDate,
+) -> Result<(PeriodKind, NaiveDate)> {
     let period = PeriodKind::parse(period).context("period must be day, week, or month")?;
     let anchor = match date {
         Some(value) => NaiveDate::parse_from_str(value, "%Y-%m-%d")
             .with_context(|| format!("invalid date {value:?}; use YYYY-MM-DD"))?,
-        None => Local::now().date_naive(),
+        None => default_date,
     };
     Ok((period, anchor))
 }
 
 fn help_text() -> &'static str {
-    "# Commands\n\n/start — begin automatic timing\n/breaktime — log elapsed time as a break when returning\n/mode auto|manual — choose entry mode\n/resettime — reset manual start to the latest boundary\n/project add|remove CODE — manage projects\n/digest day|week|month [YYYY-MM-DD] — show and save a digest\n/translate day|week|month [YYYY-MM-DD] — export an LNDM prompt\n/undo — remove today's last entry\n/end — end automatic timing\n/quit — exit\n\nShift+Tab cycles projects; Ctrl+Shift+Tab reverses. Tab moves between manual fields. Arrow/Home/End keys move the cursor. Esc closes this view."
+    "# Commands\n\n/start — begin automatic timing\n/breaktime — log elapsed time as a break when returning\n/mode auto|manual — choose entry mode\n/resettime — reset manual start to the latest boundary\n/loaddate YYYYMMDD — view and edit another date\n/project add|remove CODE — manage projects\n/colour CODE COLOUR — set a bright project colour\n/digest day|week|month [YYYY-MM-DD] — show and save a digest\n/translate day|week|month [YYYY-MM-DD] — export an LNDM prompt\n/undo — remove the loaded date's last entry\n/end — end automatic timing\n/quit — exit\n\nShift+Tab cycles projects; Ctrl+Shift+Tab reverses. Tab moves between manual fields. Arrow/Home/End keys move the cursor. Esc closes this view."
+}
+
+fn normalize_colour(colour: &str) -> Option<&'static str> {
+    match colour
+        .trim()
+        .to_ascii_lowercase()
+        .replace('_', "-")
+        .as_str()
+    {
+        "bright-red" | "red" => Some("bright-red"),
+        "bright-yellow" | "yellow" => Some("bright-yellow"),
+        "bright-green" | "green" => Some("bright-green"),
+        "bright-cyan" | "cyan" => Some("bright-cyan"),
+        "bright-blue" | "blue" => Some("bright-blue"),
+        "bright-magenta" | "magenta" => Some("bright-magenta"),
+        "white" | "bright-white" => Some("white"),
+        _ => None,
+    }
+}
+
+fn local_default_time(day: NaiveDate) -> DateTime<FixedOffset> {
+    if day == Local::now().date_naive() {
+        return now_minute();
+    }
+    let default = day.and_hms_opt(9, 0, 0).expect("09:00 is valid");
+    match Local.from_local_datetime(&default) {
+        chrono::LocalResult::Single(value) | chrono::LocalResult::Ambiguous(value, _) => {
+            value.fixed_offset()
+        }
+        chrono::LocalResult::None => now_minute(),
+    }
 }
 
 fn byte_index(text: &str, character_index: usize) -> usize {
@@ -627,7 +739,8 @@ mod tests {
 
     #[test]
     fn period_defaults_parse() {
-        let (kind, date) = parse_period("day", Some("2026-08-01")).unwrap();
+        let default = NaiveDate::from_ymd_opt(2026, 7, 1).unwrap();
+        let (kind, date) = parse_period("day", Some("2026-08-01"), default).unwrap();
         assert_eq!(kind, PeriodKind::Day);
         assert_eq!(date, NaiveDate::from_ymd_opt(2026, 8, 1).unwrap());
     }
@@ -642,6 +755,7 @@ mod tests {
             project_codes: vec!["LNDM".into()],
             selected_project: 0,
             mode: Mode::Auto,
+            project_colours: Default::default(),
         };
         let mut app = App::load(paths, config).unwrap();
         let boundary = now_minute() - Duration::minutes(60);
@@ -670,6 +784,7 @@ mod tests {
             project_codes: vec!["A".into()],
             selected_project: 0,
             mode: Mode::Manual,
+            project_colours: Default::default(),
         };
         let app = App::load(paths, config).unwrap();
         let start = DateTime::parse_from_rfc3339("2030-01-01T09:00:00+09:00").unwrap();
@@ -688,6 +803,7 @@ mod tests {
             project_codes: vec!["A".into()],
             selected_project: 0,
             mode: Mode::Manual,
+            project_colours: Default::default(),
         };
         let mut app = App::load(paths, config).unwrap();
         app.manual_start = "10:15".into();
@@ -704,5 +820,70 @@ mod tests {
         remove_before_cursor(&mut text, &mut cursor);
         assert_eq!(text, "仕事");
         assert_eq!(cursor, 1);
+    }
+
+    #[test]
+    fn manual_gap_becomes_break_and_is_undone_with_work() {
+        let directory = tempdir().unwrap();
+        let paths = Paths::at(directory.path().to_path_buf());
+        paths.initialize().unwrap();
+        let config = Config {
+            company_name: "Example".into(),
+            project_codes: vec!["A".into()],
+            selected_project: 0,
+            mode: Mode::Manual,
+            project_colours: Default::default(),
+        };
+        let mut app = App::load(paths, config).unwrap();
+        let day = app.selected_date;
+        let first_start = local_time(day, "09:00").unwrap();
+        let first_end = local_time(day, "10:00").unwrap();
+        app.entries.push(Entry::new_work(
+            "first".into(),
+            first_start,
+            first_end,
+            "A".into(),
+            "First".into(),
+        ));
+        app.manual_start = "11:00".into();
+        app.manual_end = "12:00".into();
+        app.input = "Second".into();
+
+        app.log_manual().unwrap();
+        assert_eq!(app.entries.len(), 3);
+        assert_eq!(app.entries[1].entry_type, crate::model::EntryType::Break);
+        assert_eq!(app.entries[1].duration_minutes, 60);
+
+        app.perform_undo().unwrap();
+        assert_eq!(app.entries.len(), 1);
+        assert_eq!(app.entries[0].id, "first");
+    }
+
+    #[test]
+    fn load_date_and_colour_commands_update_state() {
+        let directory = tempdir().unwrap();
+        let paths = Paths::at(directory.path().to_path_buf());
+        paths.initialize().unwrap();
+        let config = Config {
+            company_name: "Example".into(),
+            project_codes: vec!["LNDM".into()],
+            selected_project: 0,
+            mode: Mode::Manual,
+            project_colours: Default::default(),
+        };
+        let mut app = App::load(paths, config).unwrap();
+
+        app.execute_command("/loaddate 20260801").unwrap();
+        app.execute_command("/colour LNDM magenta").unwrap();
+
+        assert_eq!(
+            app.selected_date,
+            NaiveDate::from_ymd_opt(2026, 8, 1).unwrap()
+        );
+        assert_eq!(
+            app.config.project_colours.get("LNDM").map(String::as_str),
+            Some("bright-magenta")
+        );
+        assert_eq!(app.manual_field, ManualField::Description);
     }
 }

@@ -16,7 +16,9 @@ Use `ratatui`, `crossterm`, `chrono`, `csv`, `serde`, `toml`, `directories`, and
   - Log the interval from the previous boundary through the command time as a break.
   - Do not assign the interval to a project.
   - Move the automatic boundary to the command time so the next work entry starts after the break.
-- In manual mode, show project, start, end, and description fields without requiring `/start`. Tab advances fields; Shift+Tab cycles projects and Ctrl+Shift+Tab cycles backward. Default start to the latest boundary and end to one hour later; `/resettime` restores those defaults.
+- In manual mode, show description, start, and end fields without requiring `/start`. Tab advances fields; Shift+Tab cycles projects and Ctrl+Shift+Tab cycles backward. Default start to the latest boundary and end to one hour later; `/resettime` restores those defaults.
+- Lay out manual fields as description, start, and end; show the selected project in the description title and focus description by default.
+- Convert every gap between consecutive manual entries into a persisted break entry so project, work, and break totals remain consistent.
 - Edit every text field at a movable insert cursor using arrow, Home, End, Backspace, and Delete keys. Time fields display the required `HH:MM` format and insert the colon while typing an empty value.
 - Assign a stable display color to each project in totals and entry rows.
 - Reject zero-length, reversed, future, or overlapping intervals.
@@ -28,12 +30,14 @@ Use `ratatui`, `crossterm`, `chrono`, `csv`, `serde`, `toml`, `directories`, and
   - `/translate day|week|month [YYYY-MM-DD]`
   - `/breaktime`
   - `/resettime`
+  - `/loaddate YYYYMMDD`
+  - `/colour CODE COLOUR`
   - `/undo`
   - `/end`
   - `/help`
   - `/quit`
 - Project removal is blocked if the code appears in existing logs.
-- `/undo` requires confirmation, applies only to the active day, and can remove either work or break entries.
+- `/undo` requires confirmation and removes the loaded date's latest work entry together with its generated gap break, when present.
 - `/end` warns before discarding elapsed unlogged time.
 
 ## Persistence and Outputs
@@ -44,7 +48,7 @@ Store these files beneath the OS-specific application data directory:
 - `state.toml`: active day, start time, and latest automatic boundary.
 - `entries.csv`: `id,entry_type,start_at,end_at,duration_minutes,project_code,description,japanese_translation`.
   - `entry_type` is `work` or `break`.
-  - Break rows have empty project, description, and translation fields.
+  - Break rows have empty project and translation fields; generated manual gaps carry an internal description so undo can remove the work and gap together.
 - `digests/`: Markdown summaries.
 - `lndm-examples.md`: editable starter translation examples.
 - `prompts/`: exported LNDM translation prompts.
@@ -67,6 +71,7 @@ Digests will show work totals per project, overall worked time, and break time s
 
 - One automatically timed workday can be active at a time. Automatic logging and breaks require `/start`; manual entries do not.
 - Manual entries may use times later than the current system clock, but must remain within one date and may not overlap existing entries.
+- `/loaddate` changes the date shown, edited, undone, and used as the default digest date. Project colour overrides are saved in configuration and use bright terminal colours.
 - All timestamps use the machine’s local timezone and minute precision.
 - Weeks begin on Monday.
 - `/breaktime` must be entered after returning; forgetting it requires correcting the records through undo/manual entry.

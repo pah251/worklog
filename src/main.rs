@@ -4,6 +4,7 @@ mod report;
 mod storage;
 mod ui;
 
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 
 use anyhow::Result;
@@ -34,6 +35,7 @@ fn first_run_setup(paths: &Paths) -> Result<Config> {
         project_codes: project_text.split(',').map(str::to_owned).collect(),
         selected_project: 0,
         mode: Mode::Auto,
+        project_colours: BTreeMap::new(),
     };
     config.normalize();
     save_config(&paths.config, &config)?;

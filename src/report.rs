@@ -169,6 +169,7 @@ mod tests {
             project_codes: vec!["A".into()],
             selected_project: 0,
             mode: Default::default(),
+            project_colours: Default::default(),
         }
     }
 

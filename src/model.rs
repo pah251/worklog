@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, Weekday};
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +19,8 @@ pub struct Config {
     pub selected_project: usize,
     #[serde(default)]
     pub mode: Mode,
+    #[serde(default)]
+    pub project_colours: BTreeMap<String, String>,
 }
 
 impl Config {
@@ -36,6 +40,8 @@ impl Config {
             self.project_codes.push("LNDM".to_owned());
         }
         self.selected_project = self.selected_project.min(self.project_codes.len() - 1);
+        self.project_colours
+            .retain(|code, _| self.project_codes.contains(code));
     }
 
     pub fn selected_code(&self) -> &str {
