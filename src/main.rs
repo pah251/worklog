@@ -36,6 +36,7 @@ fn first_run_setup(paths: &Paths) -> Result<Config> {
         selected_project: 0,
         mode: Mode::Auto,
         project_colours: BTreeMap::new(),
+        prompt_output_dir: None,
     };
     config.normalize();
     save_config(&paths.config, &config)?;

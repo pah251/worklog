@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::PathBuf};
 
 use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, Weekday};
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,8 @@ pub struct Config {
     pub mode: Mode,
     #[serde(default)]
     pub project_colours: BTreeMap<String, String>,
+    #[serde(default)]
+    pub prompt_output_dir: Option<PathBuf>,
 }
 
 impl Config {

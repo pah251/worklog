@@ -1,3 +1,5 @@
+use std::{fs, path::PathBuf};
+
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, FixedOffset, Local, NaiveDate, NaiveTime, TimeZone, Timelike};
 
@@ -177,6 +179,19 @@ impl App {
         }
     }
 
+    pub fn submit_manual_time_field(&mut self) -> Result<()> {
+        let value = match self.manual_field {
+            ManualField::Start => &self.manual_start,
+            ManualField::End => &self.manual_end,
+            ManualField::Description => return self.submit(),
+        };
+        if value.trim().is_empty() {
+            self.advance_manual_field();
+            return Ok(());
+        }
+        self.submit()
+    }
+
     pub fn answer_confirmation(&mut self, accepted: bool) -> Result<()> {
         let Some(action) = self.confirmation.take() else {
             return Ok(());
@@ -192,6 +207,9 @@ impl App {
     }
 
     fn execute_command(&mut self, command: &str) -> Result<()> {
+        if let Some(path) = command.strip_prefix("/outdir ") {
+            return self.set_prompt_output_dir(path);
+        }
         let parts: Vec<_> = command.split_whitespace().collect();
         match parts.as_slice() {
             ["/start"] => self.start_day(),
@@ -201,10 +219,26 @@ impl App {
             ["/project", "remove", code] => self.remove_project(code),
             ["/colour", code, colour] => self.set_project_colour(code, colour),
             ["/loaddate", date] => self.load_date(date),
-            ["/digest", period] => self.create_digest(period, None),
-            ["/digest", period, date] => self.create_digest(period, Some(date)),
+            ["/digest", period] => self.create_digest(period, None, None),
+            ["/digest", period, argument] => {
+                if NaiveDate::parse_from_str(argument, "%Y-%m-%d").is_ok() {
+                    self.create_digest(period, None, Some(argument))
+                } else {
+                    self.create_digest(period, Some(argument), None)
+                }
+            }
+            ["/digest", period, project, date] => {
+                self.create_digest(period, Some(project), Some(date))
+            }
             ["/translate", period] => self.create_translation_prompt(period, None),
             ["/translate", period, date] => self.create_translation_prompt(period, Some(date)),
+            ["/outdir"] => {
+                self.status = format!(
+                    "Prompt output directory: {}",
+                    self.prompt_output_dir().display()
+                );
+                Ok(())
+            }
             ["/undo"] => self.request_undo(),
             ["/resettime"] => {
                 self.reset_manual_times();
@@ -406,9 +440,27 @@ impl App {
         Ok(())
     }
 
-    fn create_digest(&mut self, period: &str, date: Option<&str>) -> Result<()> {
+    fn create_digest(
+        &mut self,
+        period: &str,
+        project: Option<&str>,
+        date: Option<&str>,
+    ) -> Result<()> {
         let (period, anchor) = parse_period(period, date, self.selected_date)?;
-        let (path, text) = save_digest(&self.paths, &self.config, &self.entries, period, anchor)?;
+        let project = project.map(normalize_code).transpose()?;
+        if let Some(code) = &project
+            && !self.config.project_codes.contains(code)
+        {
+            bail!("project {code} does not exist");
+        }
+        let (path, text) = save_digest(
+            &self.paths,
+            &self.config,
+            &self.entries,
+            period,
+            anchor,
+            project.as_deref(),
+        )?;
         self.report = Some(text);
         self.status = format!("Saved {}", path.display());
         Ok(())
@@ -416,9 +468,53 @@ impl App {
 
     fn create_translation_prompt(&mut self, period: &str, date: Option<&str>) -> Result<()> {
         let (period, anchor) = parse_period(period, date, self.selected_date)?;
-        let path = save_translation_prompt(&self.paths, &self.entries, period, anchor)?;
+        let path = save_translation_prompt(
+            &self.paths,
+            self.prompt_output_dir(),
+            &self.entries,
+            period,
+            anchor,
+        )?;
         self.status = format!("Saved translation prompt to {}", path.display());
         Ok(())
+    }
+
+    fn set_prompt_output_dir(&mut self, path: &str) -> Result<()> {
+        let path = path.trim().trim_matches('"');
+        if path.is_empty() {
+            bail!("usage: /outdir PATH");
+        }
+        let path = PathBuf::from(path);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            std::env::current_dir()
+                .context("failed to determine the current directory")?
+                .join(path)
+        };
+        fs::create_dir_all(&path).with_context(|| {
+            format!(
+                "failed to create prompt output directory {}",
+                path.display()
+            )
+        })?;
+        let path = path.canonicalize().with_context(|| {
+            format!(
+                "failed to resolve prompt output directory {}",
+                path.display()
+            )
+        })?;
+        self.config.prompt_output_dir = Some(path.clone());
+        self.persist_config()?;
+        self.status = format!("Prompt output directory set to {}", path.display());
+        Ok(())
+    }
+
+    fn prompt_output_dir(&self) -> &std::path::Path {
+        self.config
+            .prompt_output_dir
+            .as_deref()
+            .unwrap_or(&self.paths.prompts)
     }
 
     fn request_undo(&mut self) -> Result<()> {
@@ -651,7 +747,7 @@ fn parse_period(
 }
 
 fn help_text() -> &'static str {
-    "# Commands\n\n/start — begin automatic timing\n/breaktime — log elapsed time as a break when returning\n/mode auto|manual — choose entry mode\n/resettime — reset manual start to the latest boundary\n/loaddate YYYYMMDD — view and edit another date\n/project add|remove CODE — manage projects\n/colour CODE COLOUR — set a bright project colour\n/digest day|week|month [YYYY-MM-DD] — show and save a digest\n/translate day|week|month [YYYY-MM-DD] — export an LNDM prompt\n/undo — remove the loaded date's last entry\n/end — end automatic timing\n/quit — exit\n\nShift+Tab cycles projects; Ctrl+Shift+Tab reverses. Tab moves between manual fields. Arrow/Home/End keys move the cursor. Esc closes this view."
+    "# Commands\n\n/start — begin automatic timing\n/breaktime — log elapsed time as a break when returning\n/mode auto|manual — choose entry mode\n/resettime — reset manual start to the latest boundary\n/loaddate YYYYMMDD — view and edit another date\n/project add|remove CODE — manage projects\n/colour CODE COLOUR — set a bright project colour\n/digest day|week|month [PROJECT] [YYYY-MM-DD] — show and save a digest\n/translate day|week|month [YYYY-MM-DD] — export an LNDM prompt\n/outdir PATH — set the translation prompt output directory\n/undo — remove the loaded date's last entry\n/end — end automatic timing\n/quit — exit\n\nShift+Tab cycles projects; Ctrl+Shift+Tab reverses. Tab moves between manual fields. Enter in a populated manual time field logs the entry. Arrow/Home/End keys move the cursor. Esc closes this view."
 }
 
 fn normalize_colour(colour: &str) -> Option<&'static str> {
@@ -756,6 +852,7 @@ mod tests {
             selected_project: 0,
             mode: Mode::Auto,
             project_colours: Default::default(),
+            prompt_output_dir: None,
         };
         let mut app = App::load(paths, config).unwrap();
         let boundary = now_minute() - Duration::minutes(60);
@@ -785,6 +882,7 @@ mod tests {
             selected_project: 0,
             mode: Mode::Manual,
             project_colours: Default::default(),
+            prompt_output_dir: None,
         };
         let app = App::load(paths, config).unwrap();
         let start = DateTime::parse_from_rfc3339("2030-01-01T09:00:00+09:00").unwrap();
@@ -804,11 +902,63 @@ mod tests {
             selected_project: 0,
             mode: Mode::Manual,
             project_colours: Default::default(),
+            prompt_output_dir: None,
         };
         let mut app = App::load(paths, config).unwrap();
         app.manual_start = "10:15".into();
         app.refresh_end_default();
         assert_eq!(app.manual_end, "11:15");
+    }
+
+    #[test]
+    fn enter_in_populated_manual_time_field_logs_and_focuses_description() {
+        let directory = tempdir().unwrap();
+        let paths = Paths::at(directory.path().to_path_buf());
+        paths.initialize().unwrap();
+        let config = Config {
+            company_name: "Example".into(),
+            project_codes: vec!["A".into()],
+            selected_project: 0,
+            mode: Mode::Manual,
+            project_colours: Default::default(),
+            prompt_output_dir: None,
+        };
+        let mut app = App::load(paths, config).unwrap();
+        app.selected_date = NaiveDate::from_ymd_opt(2030, 1, 1).unwrap();
+        app.input = "Completed task".into();
+        app.manual_start = "09:00".into();
+        app.manual_end = "10:00".into();
+        app.manual_field = ManualField::End;
+
+        app.submit_manual_time_field().unwrap();
+
+        assert_eq!(app.entries.len(), 1);
+        assert_eq!(app.manual_field, ManualField::Description);
+        assert!(app.input.is_empty());
+    }
+
+    #[test]
+    fn enter_in_blank_manual_time_field_does_not_log() {
+        let directory = tempdir().unwrap();
+        let paths = Paths::at(directory.path().to_path_buf());
+        paths.initialize().unwrap();
+        let config = Config {
+            company_name: "Example".into(),
+            project_codes: vec!["A".into()],
+            selected_project: 0,
+            mode: Mode::Manual,
+            project_colours: Default::default(),
+            prompt_output_dir: None,
+        };
+        let mut app = App::load(paths, config).unwrap();
+        app.input = "Completed task".into();
+        app.manual_start.clear();
+        app.manual_field = ManualField::Start;
+
+        app.submit_manual_time_field().unwrap();
+
+        assert!(app.entries.is_empty());
+        assert_eq!(app.manual_field, ManualField::End);
     }
 
     #[test]
@@ -833,6 +983,7 @@ mod tests {
             selected_project: 0,
             mode: Mode::Manual,
             project_colours: Default::default(),
+            prompt_output_dir: None,
         };
         let mut app = App::load(paths, config).unwrap();
         let day = app.selected_date;
@@ -870,6 +1021,7 @@ mod tests {
             selected_project: 0,
             mode: Mode::Manual,
             project_colours: Default::default(),
+            prompt_output_dir: None,
         };
         let mut app = App::load(paths, config).unwrap();
 
@@ -885,5 +1037,67 @@ mod tests {
             Some("bright-magenta")
         );
         assert_eq!(app.manual_field, ManualField::Description);
+    }
+
+    #[test]
+    fn outdir_is_persisted_and_used_for_translation_prompts() {
+        let directory = tempdir().unwrap();
+        let paths = Paths::at(directory.path().join("app data"));
+        paths.initialize().unwrap();
+        let config = Config {
+            company_name: "Example".into(),
+            project_codes: vec!["LNDM".into()],
+            selected_project: 0,
+            mode: Mode::Manual,
+            project_colours: Default::default(),
+            prompt_output_dir: None,
+        };
+        let mut app = App::load(paths, config).unwrap();
+        let output = directory.path().join("custom prompts");
+
+        app.execute_command(&format!("/outdir {}", output.display()))
+            .unwrap();
+        app.execute_command("/translate day").unwrap();
+
+        let configured = app.config.prompt_output_dir.as_deref().unwrap();
+        assert_eq!(configured, output.canonicalize().unwrap());
+        assert!(
+            configured
+                .join(format!("day-{}.md", app.selected_date))
+                .exists()
+        );
+        let saved = load_config(&app.paths.config).unwrap().unwrap();
+        assert_eq!(saved.prompt_output_dir, app.config.prompt_output_dir);
+    }
+
+    #[test]
+    fn digest_command_filters_by_project_code() {
+        let directory = tempdir().unwrap();
+        let paths = Paths::at(directory.path().to_path_buf());
+        paths.initialize().unwrap();
+        let config = Config {
+            company_name: "Example".into(),
+            project_codes: vec!["A".into(), "B".into()],
+            selected_project: 0,
+            mode: Mode::Manual,
+            project_colours: Default::default(),
+            prompt_output_dir: None,
+        };
+        let mut app = App::load(paths, config).unwrap();
+        app.selected_date = NaiveDate::from_ymd_opt(2026, 8, 1).unwrap();
+        let start = local_time(app.selected_date, "09:00").unwrap();
+        let middle = local_time(app.selected_date, "10:00").unwrap();
+        let end = local_time(app.selected_date, "11:00").unwrap();
+        app.entries = vec![
+            Entry::new_work("1".into(), start, middle, "A".into(), "A task".into()),
+            Entry::new_work("2".into(), middle, end, "B".into(), "B task".into()),
+        ];
+
+        app.execute_command("/digest day A").unwrap();
+
+        let report = app.report.as_deref().unwrap();
+        assert!(report.contains("A task"));
+        assert!(!report.contains("B task"));
+        assert!(app.paths.digests.join("day-2026-08-01-A.md").exists());
     }
 }

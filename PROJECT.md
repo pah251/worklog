@@ -17,6 +17,7 @@ Use `ratatui`, `crossterm`, `chrono`, `csv`, `serde`, `toml`, `directories`, and
   - Do not assign the interval to a project.
   - Move the automatic boundary to the command time so the next work entry starts after the break.
 - In manual mode, show description, start, and end fields without requiring `/start`. Tab advances fields; Shift+Tab cycles projects and Ctrl+Shift+Tab cycles backward. Default start to the latest boundary and end to one hour later; `/resettime` restores those defaults.
+- In manual mode, Enter in a populated start or end field immediately logs the current entry and returns focus to the description field. Enter on a blank time field only advances focus.
 - Lay out manual fields as description, start, and end; show the selected project in the description title and focus description by default.
 - Convert every gap between consecutive manual entries into a persisted break entry so project, work, and break totals remain consistent.
 - Edit every text field at a movable insert cursor using arrow, Home, End, Backspace, and Delete keys. Time fields display the required `HH:MM` format and insert the colon while typing an empty value.
@@ -26,8 +27,9 @@ Use `ratatui`, `crossterm`, `chrono`, `csv`, `serde`, `toml`, `directories`, and
   - `/mode auto|manual`
   - `/project add CODE`
   - `/project remove CODE`
-  - `/digest day|week|month [YYYY-MM-DD]`
+  - `/digest day|week|month [PROJECT_CODE] [YYYY-MM-DD]`
   - `/translate day|week|month [YYYY-MM-DD]`
+  - `/outdir PATH`
   - `/breaktime`
   - `/resettime`
   - `/loaddate YYYYMMDD`
@@ -44,7 +46,7 @@ Use `ratatui`, `crossterm`, `chrono`, `csv`, `serde`, `toml`, `directories`, and
 
 Store these files beneath the OS-specific application data directory:
 
-- `config.toml`: company name, project codes, selected project, and mode.
+- `config.toml`: company name, project codes, selected project, mode, project colours, and an optional translation-prompt output directory.
 - `state.toml`: active day, start time, and latest automatic boundary.
 - `entries.csv`: `id,entry_type,start_at,end_at,duration_minutes,project_code,description,japanese_translation`.
   - `entry_type` is `work` or `break`.
@@ -53,7 +55,9 @@ Store these files beneath the OS-specific application data directory:
 - `lndm-examples.md`: editable starter translation examples.
 - `prompts/`: exported LNDM translation prompts.
 
-Digests will show work totals per project, overall worked time, and break time separately. Breaks are excluded from project and total-work calculations but included in the chronological entry list. Display durations as minutes, `Hh Mm`, and decimal hours.
+`/outdir PATH` creates the directory when needed and persists its absolute path for future translation-prompt exports. With no configured override, prompts continue to use `prompts/` in the application data directory.
+
+Digests will show work totals per project, overall worked time, and break time separately. A project-filtered digest contains only that project's work entries and omits unassigned breaks. Breaks are excluded from project and total-work calculations but included in the chronological entry list for unfiltered digests. Display durations as minutes, `Hh Mm`, and decimal hours.
 
 `/translate` exports untranslated LNDM descriptions and the example file into a prompt. No OpenAI API or translation import is included.
 

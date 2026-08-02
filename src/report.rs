@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, fs, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result};
 use chrono::{NaiveDate, Timelike};
@@ -24,8 +28,16 @@ pub fn render_digest(
     entries: &[Entry],
     period: PeriodKind,
     anchor: NaiveDate,
+    project: Option<&str>,
 ) -> String {
-    let selected = entries_for_period(entries, period, anchor);
+    let selected: Vec<_> = entries_for_period(entries, period, anchor)
+        .into_iter()
+        .filter(|entry| {
+            project.is_none_or(|code| {
+                entry.entry_type == EntryType::Work && entry.project_code.as_deref() == Some(code)
+            })
+        })
+        .collect();
     let (start, end) = period.bounds(anchor);
     let mut totals: BTreeMap<&str, i64> = BTreeMap::new();
     let mut breaks = 0;
@@ -41,18 +53,19 @@ pub fn render_digest(
         }
     }
     let work_total: i64 = totals.values().sum();
+    let title_project = project.map_or_else(String::new, |code| format!(" {code}"));
     let mut output = format!(
-        "# {} worklog: {} to {}\n\n## Totals\n\n",
+        "# {}{title_project} worklog: {} to {}\n\n## Totals\n\n",
         config.company_name, start, end
     );
     for (project, minutes) in totals {
         output.push_str(&format!("- **{project}:** {}\n", format_duration(minutes)));
     }
-    output.push_str(&format!(
-        "- **Worked:** {}\n- **Breaks:** {}\n\n## Entries\n\n",
-        format_duration(work_total),
-        format_duration(breaks)
-    ));
+    output.push_str(&format!("- **Worked:** {}\n", format_duration(work_total)));
+    if project.is_none() {
+        output.push_str(&format!("- **Breaks:** {}\n", format_duration(breaks)));
+    }
+    output.push_str("\n## Entries\n\n");
     if selected.is_empty() {
         output.push_str("No entries.\n");
     } else {
@@ -92,16 +105,21 @@ pub fn save_digest(
     entries: &[Entry],
     period: PeriodKind,
     anchor: NaiveDate,
+    project: Option<&str>,
 ) -> Result<(PathBuf, String)> {
-    let text = render_digest(config, entries, period, anchor);
+    let text = render_digest(config, entries, period, anchor, project);
     let period_name = period_name(period);
-    let path = paths.digests.join(format!("{period_name}-{anchor}.md"));
+    let project_suffix = project.map_or_else(String::new, |code| format!("-{code}"));
+    let path = paths
+        .digests
+        .join(format!("{period_name}-{anchor}{project_suffix}.md"));
     write_atomic(&path, text.as_bytes())?;
     Ok((path, text))
 }
 
 pub fn save_translation_prompt(
     paths: &Paths,
+    output_dir: &Path,
     entries: &[Entry],
     period: PeriodKind,
     anchor: NaiveDate,
@@ -133,9 +151,7 @@ pub fn save_translation_prompt(
             prompt.push_str(&format!("- {} | {}\n", entry.id, entry.description));
         }
     }
-    let path = paths
-        .prompts
-        .join(format!("{}-{anchor}.md", period_name(period)));
+    let path = output_dir.join(format!("{}-{anchor}.md", period_name(period)));
     write_atomic(&path, prompt.as_bytes())?;
     Ok(path)
 }
@@ -170,6 +186,7 @@ mod tests {
             selected_project: 0,
             mode: Default::default(),
             project_colours: Default::default(),
+            prompt_output_dir: None,
         }
     }
 
@@ -187,8 +204,35 @@ mod tests {
             &entries,
             PeriodKind::Day,
             NaiveDate::from_ymd_opt(2026, 8, 1).unwrap(),
+            None,
         );
         assert!(digest.contains("**Worked:** 1h 00m (1.00 h)"));
         assert!(digest.contains("**Breaks:** 1h 00m (1.00 h)"));
+    }
+
+    #[test]
+    fn project_digest_excludes_other_projects_and_breaks() {
+        let start = DateTime::parse_from_rfc3339("2026-08-01T09:00:00+09:00").unwrap();
+        let middle = DateTime::parse_from_rfc3339("2026-08-01T10:00:00+09:00").unwrap();
+        let end = DateTime::parse_from_rfc3339("2026-08-01T11:00:00+09:00").unwrap();
+        let entries = vec![
+            Entry::new_work("1".into(), start, middle, "A".into(), "A task".into()),
+            Entry::new_work("2".into(), middle, end, "B".into(), "B task".into()),
+            Entry::new_break("3".into(), end, end + chrono::Duration::minutes(30)),
+        ];
+
+        let digest = render_digest(
+            &config(),
+            &entries,
+            PeriodKind::Day,
+            NaiveDate::from_ymd_opt(2026, 8, 1).unwrap(),
+            Some("A"),
+        );
+
+        assert!(digest.contains("Example A worklog"));
+        assert!(digest.contains("A task"));
+        assert!(!digest.contains("B task"));
+        assert!(!digest.contains("BREAK"));
+        assert!(!digest.contains("**Breaks:**"));
     }
 }

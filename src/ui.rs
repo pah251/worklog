@@ -87,8 +87,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
                 && app.manual_field != ManualField::Description
                 && !app.input.starts_with('/') =>
         {
-            app.advance_manual_field();
-            Ok(())
+            app.submit_manual_time_field()
         }
         KeyCode::Enter => app.submit(),
         KeyCode::Backspace => {
