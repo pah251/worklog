@@ -18,12 +18,18 @@ use crate::{
 fn main() -> Result<()> {
     let paths = Paths::discover()?;
     paths.initialize()?;
-    let config = match App::existing_config(&paths)? {
+    let mut config = match App::existing_config(&paths)? {
         Some(config) => config,
         None => first_run_setup(&paths)?,
     };
-    let mut app = App::load(paths, config)?;
-    ui::run(&mut app)
+    loop {
+        let mut app = App::load(paths.clone(), config)?;
+        ui::run(&mut app)?;
+        if !app.should_setup {
+            return Ok(());
+        }
+        config = first_run_setup(&paths)?;
+    }
 }
 
 fn first_run_setup(paths: &Paths) -> Result<Config> {

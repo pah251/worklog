@@ -5,7 +5,7 @@ use chrono::{DateTime, FixedOffset, Local, NaiveDate, NaiveTime, TimeZone, Timel
 
 use crate::{
     model::{Config, Entry, Mode, PeriodKind, WorkState, overlaps},
-    report::{save_digest, save_translation_prompt},
+    report::{save_digest, save_ranged_digest, save_translation_prompt},
     storage::{
         Paths, append_entry, load_config, load_entries, load_state, save_config, save_entries,
         save_state,
@@ -23,6 +23,7 @@ pub enum ManualField {
 pub enum Confirmation {
     Undo,
     EndDiscard,
+    Clear,
 }
 
 pub struct App {
@@ -41,7 +42,9 @@ pub struct App {
     pub status: String,
     pub report: Option<String>,
     pub confirmation: Option<Confirmation>,
+    pub pending_clear_range: Option<(NaiveDate, NaiveDate)>,
     pub should_quit: bool,
+    pub should_setup: bool,
 }
 
 impl App {
@@ -65,7 +68,9 @@ impl App {
             status: "Type /start to begin the day; /help lists commands".into(),
             report: None,
             confirmation: None,
+            pending_clear_range: None,
             should_quit: false,
+            should_setup: false,
         };
         app.prepare_manual_fields();
         Ok(app)
@@ -100,27 +105,45 @@ impl App {
             ManualField::End => ManualField::Description,
             ManualField::Description => ManualField::Start,
         };
+        match self.manual_field {
+            ManualField::Start => self.manual_start_cursor = 0,
+            ManualField::End => self.manual_end_cursor = 0,
+            ManualField::Description => {}
+        }
     }
 
     pub fn insert_character(&mut self, character: char) {
         let is_time = self.config.mode == Mode::Manual
             && matches!(self.manual_field, ManualField::Start | ManualField::End);
-        if is_time && !character.is_ascii_digit() && character != ':' {
+        if is_time {
+            let (text, cursor) = self.active_editor_mut();
+            overwrite_time_character(text, cursor, character);
             return;
         }
         let (text, cursor) = self.active_editor_mut();
         insert_at_cursor(text, cursor, character);
-        if is_time {
-            auto_insert_time_colon(text, cursor);
-        }
     }
 
     pub fn backspace(&mut self) {
+        if self.config.mode == Mode::Manual
+            && matches!(self.manual_field, ManualField::Start | ManualField::End)
+        {
+            let (text, cursor) = self.active_editor_mut();
+            remove_time_before_cursor(text, cursor);
+            return;
+        }
         let (text, cursor) = self.active_editor_mut();
         remove_before_cursor(text, cursor);
     }
 
     pub fn delete(&mut self) {
+        if self.config.mode == Mode::Manual
+            && matches!(self.manual_field, ManualField::Start | ManualField::End)
+        {
+            let (text, cursor) = self.active_editor_mut();
+            remove_time_at_cursor(text, cursor);
+            return;
+        }
         let (text, cursor) = self.active_editor_mut();
         remove_at_cursor(text, cursor);
     }
@@ -197,12 +220,16 @@ impl App {
             return Ok(());
         };
         if !accepted {
+            if action == Confirmation::Clear {
+                self.pending_clear_range = None;
+            }
             self.status = "Cancelled".into();
             return Ok(());
         }
         match action {
             Confirmation::Undo => self.perform_undo(),
             Confirmation::EndDiscard => self.finish_day(),
+            Confirmation::Clear => self.perform_clear(),
         }
     }
 
@@ -219,12 +246,24 @@ impl App {
             ["/project", "remove", code] => self.remove_project(code),
             ["/colour", code, colour] => self.set_project_colour(code, colour),
             ["/loaddate", date] => self.load_date(date),
-            ["/digest", period] => self.create_digest(period, None, None),
-            ["/digest", period, argument] => {
-                if NaiveDate::parse_from_str(argument, "%Y-%m-%d").is_ok() {
-                    self.create_digest(period, None, Some(argument))
+            ["/clear"] => self.request_clear(None, None),
+            ["/clear", date] => self.request_clear(Some(date), None),
+            ["/clear", start, end] => self.request_clear(Some(start), Some(end)),
+            ["/digest"] => self.create_digest("day", None, None),
+            ["/digest", argument] => {
+                if PeriodKind::parse(argument).is_some() {
+                    self.create_digest(argument, None, None)
                 } else {
-                    self.create_digest(period, Some(argument), None)
+                    self.create_single_day_digest(argument)
+                }
+            }
+            ["/digest", first, second] => {
+                if is_compact_date(first) && is_compact_date(second) {
+                    self.create_ranged_digest(first, second)
+                } else if NaiveDate::parse_from_str(second, "%Y-%m-%d").is_ok() {
+                    self.create_digest(first, None, Some(second))
+                } else {
+                    self.create_digest(first, Some(second), None)
                 }
             }
             ["/digest", period, project, date] => {
@@ -233,9 +272,15 @@ impl App {
             ["/translate", period] => self.create_translation_prompt(period, None),
             ["/translate", period, date] => self.create_translation_prompt(period, Some(date)),
             ["/outdir"] => {
-                self.status = format!(
-                    "Prompt output directory: {}",
-                    self.prompt_output_dir().display()
+                self.status = self.config.prompt_output_dir.as_ref().map_or_else(
+                    || {
+                        format!(
+                            "Default outputs — digests: {}; prompts: {}",
+                            self.paths.digests.display(),
+                            self.paths.prompts.display()
+                        )
+                    },
+                    |path| format!("Output directory: {}", path.display()),
                 );
                 Ok(())
             }
@@ -245,6 +290,11 @@ impl App {
                 Ok(())
             }
             ["/end"] => self.request_end(),
+            ["/setup"] => {
+                self.should_setup = true;
+                self.should_quit = true;
+                Ok(())
+            }
             ["/help"] => {
                 self.report = Some(help_text().into());
                 Ok(())
@@ -337,7 +387,7 @@ impl App {
         self.input.clear();
         self.input_cursor = 0;
         self.manual_start = end.format("%H:%M").to_string();
-        self.manual_start_cursor = self.manual_start.len();
+        self.manual_start_cursor = 0;
         self.refresh_end_default();
         self.manual_field = ManualField::Description;
         self.status = format!("Logged {} minutes", (end - start).num_minutes());
@@ -454,12 +504,45 @@ impl App {
             bail!("project {code} does not exist");
         }
         let (path, text) = save_digest(
-            &self.paths,
+            self.digest_output_dir(),
             &self.config,
             &self.entries,
             period,
             anchor,
             project.as_deref(),
+        )?;
+        self.report = Some(text);
+        self.status = format!("Saved {}", path.display());
+        Ok(())
+    }
+
+    fn create_single_day_digest(&mut self, date: &str) -> Result<()> {
+        let anchor = parse_clear_date(date)?;
+        let (path, text) = save_digest(
+            self.digest_output_dir(),
+            &self.config,
+            &self.entries,
+            PeriodKind::Day,
+            anchor,
+            None,
+        )?;
+        self.report = Some(text);
+        self.status = format!("Saved {}", path.display());
+        Ok(())
+    }
+
+    fn create_ranged_digest(&mut self, start: &str, end: &str) -> Result<()> {
+        let start = parse_clear_date(start)?;
+        let end = parse_clear_date(end)?;
+        if end < start {
+            bail!("digest end date cannot precede its start date");
+        }
+        let (path, text) = save_ranged_digest(
+            self.digest_output_dir(),
+            &self.config,
+            &self.entries,
+            start,
+            end,
         )?;
         self.report = Some(text);
         self.status = format!("Saved {}", path.display());
@@ -492,22 +575,22 @@ impl App {
                 .context("failed to determine the current directory")?
                 .join(path)
         };
-        fs::create_dir_all(&path).with_context(|| {
-            format!(
-                "failed to create prompt output directory {}",
-                path.display()
-            )
-        })?;
-        let path = path.canonicalize().with_context(|| {
-            format!(
-                "failed to resolve prompt output directory {}",
-                path.display()
-            )
-        })?;
+        fs::create_dir_all(&path)
+            .with_context(|| format!("failed to create output directory {}", path.display()))?;
+        let path = path
+            .canonicalize()
+            .with_context(|| format!("failed to resolve output directory {}", path.display()))?;
         self.config.prompt_output_dir = Some(path.clone());
         self.persist_config()?;
-        self.status = format!("Prompt output directory set to {}", path.display());
+        self.status = format!("Output directory set to {}", path.display());
         Ok(())
+    }
+
+    fn digest_output_dir(&self) -> &std::path::Path {
+        self.config
+            .prompt_output_dir
+            .as_deref()
+            .unwrap_or(&self.paths.digests)
     }
 
     fn prompt_output_dir(&self) -> &std::path::Path {
@@ -558,6 +641,68 @@ impl App {
         }
         self.prepare_manual_fields();
         self.status = "Removed the most recent entry".into();
+        Ok(())
+    }
+
+    fn request_clear(&mut self, start: Option<&str>, end: Option<&str>) -> Result<()> {
+        let today = Local::now().date_naive();
+        let start = start.map(parse_clear_date).transpose()?.unwrap_or(today);
+        let end = end.map(parse_clear_date).transpose()?.unwrap_or(start);
+        if end < start {
+            bail!("clear end date cannot precede its start date");
+        }
+        let count = self
+            .entries
+            .iter()
+            .filter(|entry| {
+                let date = entry.start_at.date_naive();
+                date >= start && date <= end
+            })
+            .count();
+        if count == 0 {
+            bail!("there are no entries to clear in that date range");
+        }
+        self.pending_clear_range = Some((start, end));
+        self.confirmation = Some(Confirmation::Clear);
+        self.status = if start == end {
+            format!("Clear {count} entries from {start}? (y/n)")
+        } else {
+            format!("Clear {count} entries from {start} through {end}? (y/n)")
+        };
+        Ok(())
+    }
+
+    fn perform_clear(&mut self) -> Result<()> {
+        let (start, end) = self
+            .pending_clear_range
+            .take()
+            .context("there is no pending date range to clear")?;
+        let original_count = self.entries.len();
+        let mut updated = self.entries.clone();
+        updated.retain(|entry| {
+            let date = entry.start_at.date_naive();
+            date < start || date > end
+        });
+        save_entries(&self.paths.entries, &updated)?;
+        self.entries = updated;
+
+        if self
+            .state
+            .active_day
+            .is_some_and(|date| date >= start && date <= end)
+        {
+            self.state.boundary = self.state.day_started_at;
+            save_state(&self.paths.state, &self.state)?;
+        }
+        if self.selected_date >= start && self.selected_date <= end {
+            self.prepare_manual_fields();
+        }
+        self.status = format!(
+            "Cleared {} entries from {} through {}",
+            original_count - self.entries.len(),
+            start,
+            end
+        );
         Ok(())
     }
 
@@ -642,7 +787,7 @@ impl App {
     fn reset_manual_times(&mut self) {
         let start = self.default_manual_start();
         self.manual_start = start.format("%H:%M").to_string();
-        self.manual_start_cursor = self.manual_start.chars().count();
+        self.manual_start_cursor = 0;
         self.refresh_end_default();
         self.manual_field = ManualField::Description;
         self.status = format!("Manual start reset to {}", self.manual_start);
@@ -670,7 +815,7 @@ impl App {
         let end_minutes =
             (i64::from(start.hour()) * 60 + i64::from(start.minute()) + 60).min(23 * 60 + 59);
         self.manual_end = format!("{:02}:{:02}", end_minutes / 60, end_minutes % 60);
-        self.manual_end_cursor = self.manual_end.chars().count();
+        self.manual_end_cursor = 0;
     }
 
     pub fn current_entries(&self) -> Vec<&Entry> {
@@ -732,6 +877,15 @@ fn normalize_code(code: &str) -> Result<String> {
     Ok(code)
 }
 
+fn parse_clear_date(value: &str) -> Result<NaiveDate> {
+    NaiveDate::parse_from_str(value, "%Y%m%d")
+        .with_context(|| format!("invalid date {value:?}; use YYYYMMDD"))
+}
+
+fn is_compact_date(value: &str) -> bool {
+    NaiveDate::parse_from_str(value, "%Y%m%d").is_ok()
+}
+
 fn parse_period(
     period: &str,
     date: Option<&str>,
@@ -747,7 +901,7 @@ fn parse_period(
 }
 
 fn help_text() -> &'static str {
-    "# Commands\n\n/start — begin automatic timing\n/breaktime — log elapsed time as a break when returning\n/mode auto|manual — choose entry mode\n/resettime — reset manual start to the latest boundary\n/loaddate YYYYMMDD — view and edit another date\n/project add|remove CODE — manage projects\n/colour CODE COLOUR — set a bright project colour\n/digest day|week|month [PROJECT] [YYYY-MM-DD] — show and save a digest\n/translate day|week|month [YYYY-MM-DD] — export an LNDM prompt\n/outdir PATH — set the translation prompt output directory\n/undo — remove the loaded date's last entry\n/end — end automatic timing\n/quit — exit\n\nShift+Tab cycles projects; Ctrl+Shift+Tab reverses. Tab moves between manual fields. Enter in a populated manual time field logs the entry. Arrow/Home/End keys move the cursor. Esc closes this view."
+    "# Commands\n\n/start — begin automatic timing\n/breaktime — log elapsed time as a break when returning\n/mode auto|manual — choose entry mode\n/resettime — reset manual start to the latest boundary\n/loaddate YYYYMMDD — view and edit another date\n/clear [YYYYMMDD] [YYYYMMDD] — clear today, one date, or an inclusive range\n/project add|remove CODE — manage projects\n/colour CODE COLOUR — set a bright project colour\n/digest [day|week|month] [PROJECT] [YYYY-MM-DD] — show and save a period digest\n/digest [YYYYMMDD] [YYYYMMDD] — save today, one date, or an inclusive range\n/translate day|week|month [YYYY-MM-DD] — export an LNDM prompt\n/outdir PATH — set the digest and prompt output directory\n/setup — rerun company and project setup\n/undo — remove the loaded date's last entry\n/end — end automatic timing\n/quit — exit\n\nShift+Tab cycles projects; Ctrl+Shift+Tab reverses. Tab moves between manual fields. Manual times overwrite at the cursor in HH:MM format. Enter in a populated manual time field logs the entry. Arrow/Home/End keys move the cursor. Esc closes this view."
 }
 
 fn normalize_colour(colour: &str) -> Option<&'static str> {
@@ -813,11 +967,101 @@ fn remove_at_cursor(text: &mut String, cursor: &mut usize) {
     text.replace_range(start..end, "");
 }
 
-fn auto_insert_time_colon(text: &mut String, cursor: &mut usize) {
-    if !text.contains(':') && text.len() == 2 && text.chars().all(|value| value.is_ascii_digit()) {
-        text.push(':');
-        *cursor += 1;
+fn overwrite_time_character(text: &mut String, cursor: &mut usize, character: char) {
+    let mut digits: Vec<char> = text.chars().filter(char::is_ascii_digit).take(4).collect();
+    if character == ':' {
+        if digits.len() >= 2 {
+            *text = format_time_digits(&digits);
+            *cursor = 3;
+        }
+        return;
     }
+    if !character.is_ascii_digit() {
+        return;
+    }
+
+    let slot = time_digit_slot(*cursor);
+    if slot < digits.len() {
+        digits[slot] = character;
+    } else if slot == digits.len() && digits.len() < 4 {
+        digits.push(character);
+    } else {
+        return;
+    }
+    *text = format_time_digits(&digits);
+    *cursor = cursor_after_time_slot(slot).min(text.chars().count());
+}
+
+fn remove_time_before_cursor(text: &mut String, cursor: &mut usize) {
+    if *cursor == 0 {
+        return;
+    }
+    let mut digits: Vec<char> = text.chars().filter(char::is_ascii_digit).take(4).collect();
+    let slot = match *cursor {
+        1 => 0,
+        2 | 3 => 1,
+        4 => 2,
+        _ => 3,
+    };
+    if slot >= digits.len() {
+        return;
+    }
+    digits.remove(slot);
+    *text = format_time_digits(&digits);
+    *cursor = cursor_before_time_slot(slot).min(text.chars().count());
+}
+
+fn remove_time_at_cursor(text: &mut String, cursor: &mut usize) {
+    let mut digits: Vec<char> = text.chars().filter(char::is_ascii_digit).take(4).collect();
+    let slot = time_digit_slot(*cursor);
+    if slot >= digits.len() {
+        return;
+    }
+    digits.remove(slot);
+    *text = format_time_digits(&digits);
+    *cursor = cursor_before_time_slot(slot).min(text.chars().count());
+}
+
+fn time_digit_slot(cursor: usize) -> usize {
+    match cursor {
+        0 => 0,
+        1 => 1,
+        2 | 3 => 2,
+        4 => 3,
+        _ => 4,
+    }
+}
+
+fn cursor_after_time_slot(slot: usize) -> usize {
+    match slot {
+        0 => 1,
+        1 => 3,
+        2 => 4,
+        _ => 5,
+    }
+}
+
+fn cursor_before_time_slot(slot: usize) -> usize {
+    match slot {
+        0 => 0,
+        1 => 1,
+        2 => 3,
+        _ => 4,
+    }
+}
+
+fn format_time_digits(digits: &[char]) -> String {
+    let mut output = String::with_capacity(5);
+    for (index, digit) in digits.iter().enumerate() {
+        if index == 2 {
+            output.push(':');
+        }
+        output.push(*digit);
+    }
+    if digits.len() == 2 {
+        output.push(':');
+    }
+    output
 }
 
 #[cfg(test)]
@@ -908,6 +1152,7 @@ mod tests {
         app.manual_start = "10:15".into();
         app.refresh_end_default();
         assert_eq!(app.manual_end, "11:15");
+        assert_eq!(app.manual_end_cursor, 0);
     }
 
     #[test]
@@ -970,6 +1215,29 @@ mod tests {
         remove_before_cursor(&mut text, &mut cursor);
         assert_eq!(text, "仕事");
         assert_eq!(cursor, 1);
+    }
+
+    #[test]
+    fn manual_time_input_overwrites_and_stays_in_hh_mm_shape() {
+        let mut text = "09:00".to_owned();
+        let mut cursor = 0;
+
+        for character in ['1', '2', '3', '4', '5'] {
+            overwrite_time_character(&mut text, &mut cursor, character);
+        }
+
+        assert_eq!(text, "12:34");
+        assert_eq!(cursor, 5);
+        assert_eq!(text.chars().count(), 5);
+        overwrite_time_character(&mut text, &mut cursor, '9');
+        assert_eq!(text, "12:34");
+
+        text.clear();
+        cursor = 0;
+        for character in ['0', '8', '3', '0'] {
+            overwrite_time_character(&mut text, &mut cursor, character);
+        }
+        assert_eq!(text, "08:30");
     }
 
     #[test]
@@ -1037,6 +1305,10 @@ mod tests {
             Some("bright-magenta")
         );
         assert_eq!(app.manual_field, ManualField::Description);
+
+        app.execute_command("/setup").unwrap();
+        assert!(app.should_setup);
+        assert!(app.should_quit);
     }
 
     #[test]
@@ -1058,9 +1330,15 @@ mod tests {
         app.execute_command(&format!("/outdir {}", output.display()))
             .unwrap();
         app.execute_command("/translate day").unwrap();
+        app.execute_command("/digest").unwrap();
 
         let configured = app.config.prompt_output_dir.as_deref().unwrap();
         assert_eq!(configured, output.canonicalize().unwrap());
+        assert!(
+            configured
+                .join(format!("translate-day-{}.md", app.selected_date))
+                .exists()
+        );
         assert!(
             configured
                 .join(format!("day-{}.md", app.selected_date))
@@ -1068,6 +1346,36 @@ mod tests {
         );
         let saved = load_config(&app.paths.config).unwrap().unwrap();
         assert_eq!(saved.prompt_output_dir, app.config.prompt_output_dir);
+    }
+
+    #[test]
+    fn compact_digest_dates_create_single_day_and_range_outputs() {
+        let directory = tempdir().unwrap();
+        let paths = Paths::at(directory.path().to_path_buf());
+        paths.initialize().unwrap();
+        let config = Config {
+            company_name: "Example".into(),
+            project_codes: vec!["A".into()],
+            selected_project: 0,
+            mode: Mode::Manual,
+            project_colours: Default::default(),
+            prompt_output_dir: None,
+        };
+        let mut app = App::load(paths, config).unwrap();
+
+        app.execute_command("/digest 20260801").unwrap();
+        assert!(app.paths.digests.join("day-2026-08-01.md").exists());
+
+        app.execute_command("/digest 20260801 20260803").unwrap();
+        assert!(
+            app.paths
+                .digests
+                .join("range-2026-08-01-to-2026-08-03.md")
+                .exists()
+        );
+        let report = app.report.as_deref().unwrap();
+        assert!(report.contains("worklog: 2026-08-01 to 2026-08-03"));
+        assert!(report.contains("| 2026-08-03 | 0.00 |"));
     }
 
     #[test]
@@ -1099,5 +1407,90 @@ mod tests {
         assert!(report.contains("A task"));
         assert!(!report.contains("B task"));
         assert!(app.paths.digests.join("day-2026-08-01-A.md").exists());
+    }
+
+    #[test]
+    fn clear_range_removes_inclusive_dates_and_resets_active_boundary() {
+        let directory = tempdir().unwrap();
+        let paths = Paths::at(directory.path().to_path_buf());
+        paths.initialize().unwrap();
+        let config = Config {
+            company_name: "Example".into(),
+            project_codes: vec!["A".into()],
+            selected_project: 0,
+            mode: Mode::Manual,
+            project_colours: Default::default(),
+            prompt_output_dir: None,
+        };
+        let mut app = App::load(paths, config).unwrap();
+        let first = DateTime::parse_from_rfc3339("2026-08-01T09:00:00+09:00").unwrap();
+        let second = DateTime::parse_from_rfc3339("2026-08-02T09:00:00+09:00").unwrap();
+        let third = DateTime::parse_from_rfc3339("2026-08-03T09:00:00+09:00").unwrap();
+        app.entries = vec![
+            Entry::new_work(
+                "1".into(),
+                first,
+                first + Duration::hours(1),
+                "A".into(),
+                "First".into(),
+            ),
+            Entry::new_work(
+                "2".into(),
+                second,
+                second + Duration::hours(1),
+                "A".into(),
+                "Second".into(),
+            ),
+            Entry::new_work(
+                "3".into(),
+                third,
+                third + Duration::hours(1),
+                "A".into(),
+                "Third".into(),
+            ),
+        ];
+        app.state.active_day = Some(second.date_naive());
+        app.state.day_started_at = Some(second - Duration::hours(1));
+        app.state.boundary = Some(second + Duration::hours(1));
+
+        app.execute_command("/clear 20260801 20260802").unwrap();
+        assert_eq!(app.entries.len(), 3);
+        assert_eq!(app.confirmation, Some(Confirmation::Clear));
+        app.answer_confirmation(true).unwrap();
+
+        assert_eq!(app.entries.len(), 1);
+        assert_eq!(app.entries[0].id, "3");
+        assert_eq!(app.state.boundary, app.state.day_started_at);
+        assert_eq!(load_entries(&app.paths.entries).unwrap(), app.entries);
+    }
+
+    #[test]
+    fn clear_without_date_targets_today() {
+        let directory = tempdir().unwrap();
+        let paths = Paths::at(directory.path().to_path_buf());
+        paths.initialize().unwrap();
+        let config = Config {
+            company_name: "Example".into(),
+            project_codes: vec!["A".into()],
+            selected_project: 0,
+            mode: Mode::Manual,
+            project_colours: Default::default(),
+            prompt_output_dir: None,
+        };
+        let mut app = App::load(paths, config).unwrap();
+        let today = Local::now().date_naive();
+        let start = local_time(today, "12:00").unwrap();
+        let end = local_time(today, "13:00").unwrap();
+        app.entries.push(Entry::new_work(
+            "today".into(),
+            start,
+            end,
+            "A".into(),
+            "Today".into(),
+        ));
+
+        app.execute_command("/clear").unwrap();
+
+        assert_eq!(app.pending_clear_range, Some((today, today)));
     }
 }

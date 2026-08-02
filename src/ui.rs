@@ -165,7 +165,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
         .split(frame.area());
 
     let active = match (app.state.active_day, app.state.day_started_at) {
-        (Some(_), Some(start)) => format!("ACTIVE {}", start.format("%H:%M")),
+        (Some(_), Some(start)) => format!("ACTIVE START: {}", start.format("%H:%M")),
         (Some(_), None) => "ACTIVE".into(),
         _ => "NOT STARTED".into(),
     };
@@ -174,7 +174,12 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
             format!("{} — worklog", app.config.company_name),
             Style::default().add_modifier(Modifier::BOLD),
         ),
-        Span::raw(format!(" — {} — {}", app.selected_date, active)),
+        Span::raw(format!(
+            " — {} ({}) — {}",
+            app.selected_date,
+            app.selected_date.format("%A"),
+            active
+        )),
     ]))
     .block(Block::default().borders(Borders::ALL));
     frame.render_widget(header, areas[0]);

@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use chrono::{NaiveDate, Timelike};
+use chrono::{Duration, NaiveDate, Timelike};
 
 use crate::{
     model::{Config, Entry, EntryType, PeriodKind},
@@ -30,15 +30,47 @@ pub fn render_digest(
     anchor: NaiveDate,
     project: Option<&str>,
 ) -> String {
-    let selected: Vec<_> = entries_for_period(entries, period, anchor)
-        .into_iter()
+    let (start, end) = period.bounds(anchor);
+    render_digest_range(
+        config,
+        entries,
+        start,
+        end,
+        project,
+        matches!(period, PeriodKind::Week | PeriodKind::Month),
+    )
+}
+
+pub fn render_ranged_digest(
+    config: &Config,
+    entries: &[Entry],
+    start: NaiveDate,
+    end: NaiveDate,
+    project: Option<&str>,
+) -> String {
+    render_digest_range(config, entries, start, end, project, true)
+}
+
+fn render_digest_range(
+    config: &Config,
+    entries: &[Entry],
+    start: NaiveDate,
+    end: NaiveDate,
+    project: Option<&str>,
+    show_daily_breakdown: bool,
+) -> String {
+    let selected: Vec<_> = entries
+        .iter()
+        .filter(|entry| {
+            let date = entry.start_at.date_naive();
+            date >= start && date <= end
+        })
         .filter(|entry| {
             project.is_none_or(|code| {
                 entry.entry_type == EntryType::Work && entry.project_code.as_deref() == Some(code)
             })
         })
         .collect();
-    let (start, end) = period.bounds(anchor);
     let mut totals: BTreeMap<&str, i64> = BTreeMap::new();
     let mut breaks = 0;
 
@@ -55,52 +87,109 @@ pub fn render_digest(
     let work_total: i64 = totals.values().sum();
     let title_project = project.map_or_else(String::new, |code| format!(" {code}"));
     let mut output = format!(
-        "# {}{title_project} worklog: {} to {}\n\n## Totals\n\n",
+        "# {}{title_project} worklog: {} to {}\n\n## Project totals\n\n",
         config.company_name, start, end
     );
-    for (project, minutes) in totals {
-        output.push_str(&format!("- **{project}:** {}\n", format_duration(minutes)));
+
+    output.push_str("| Project | Hours | Duration |\n| --- | ---: | ---: |\n");
+    let projects: Vec<&str> = project.map_or_else(
+        || config.project_codes.iter().map(String::as_str).collect(),
+        |code| vec![code],
+    );
+    for code in &projects {
+        let minutes = *totals.get(code).unwrap_or(&0);
+        output.push_str(&format!(
+            "| {code} | {:.2} | {} |\n",
+            hours(minutes),
+            format_duration(minutes)
+        ));
     }
-    output.push_str(&format!("- **Worked:** {}\n", format_duration(work_total)));
+
+    output.push_str("\n## Summary\n\n| Metric | Hours | Duration |\n| --- | ---: | ---: |\n");
+    output.push_str(&format!(
+        "| Worked | {:.2} | {} |\n",
+        hours(work_total),
+        format_duration(work_total)
+    ));
     if project.is_none() {
-        output.push_str(&format!("- **Breaks:** {}\n", format_duration(breaks)));
+        output.push_str(&format!(
+            "| Breaks | {:.2} | {} |\n",
+            hours(breaks),
+            format_duration(breaks)
+        ));
     }
-    output.push_str("\n## Entries\n\n");
+
+    if show_daily_breakdown {
+        output.push_str("\n## Daily project hours\n\n| Date");
+        for code in &projects {
+            output.push_str(&format!(" | {code}"));
+        }
+        output.push_str(" |\n| ---");
+        for _ in &projects {
+            output.push_str(" | ---:");
+        }
+        output.push_str(" |\n");
+
+        let mut date = start;
+        while date <= end {
+            output.push_str(&format!("| {date}"));
+            for code in &projects {
+                let minutes: i64 = selected
+                    .iter()
+                    .filter(|entry| {
+                        entry.entry_type == EntryType::Work
+                            && entry.start_at.date_naive() == date
+                            && entry.project_code.as_deref() == Some(*code)
+                    })
+                    .map(|entry| entry.duration_minutes)
+                    .sum();
+                output.push_str(&format!(" | {:.2}", hours(minutes)));
+            }
+            output.push_str(" |\n");
+            date += Duration::days(1);
+        }
+    }
+
+    output.push_str(
+        "\n## Entries\n\n| Date | Time | Project | Hours | Description |\n| --- | --- | --- | ---: | --- |\n",
+    );
     if selected.is_empty() {
-        output.push_str("No entries.\n");
+        output.push_str("| — | — | — | 0.00 | No entries |\n");
     } else {
         for entry in selected {
             let start_time = entry.start_at.time();
             let end_time = entry.end_at.time();
-            match entry.entry_type {
-                EntryType::Work => output.push_str(&format!(
-                    "- {} {:02}:{:02}-{:02}:{:02} [{}] {} ({})\n",
-                    entry.start_at.date_naive(),
-                    start_time.hour(),
-                    start_time.minute(),
-                    end_time.hour(),
-                    end_time.minute(),
+            let (code, description) = match entry.entry_type {
+                EntryType::Work => (
                     entry.project_code.as_deref().unwrap_or("Unknown"),
-                    entry.description,
-                    format_duration(entry.duration_minutes)
-                )),
-                EntryType::Break => output.push_str(&format!(
-                    "- {} {:02}:{:02}-{:02}:{:02} [BREAK] ({})\n",
-                    entry.start_at.date_naive(),
-                    start_time.hour(),
-                    start_time.minute(),
-                    end_time.hour(),
-                    end_time.minute(),
-                    format_duration(entry.duration_minutes)
-                )),
-            }
+                    escape_table_cell(&entry.description),
+                ),
+                EntryType::Break => ("BREAK", "Break time".to_owned()),
+            };
+            output.push_str(&format!(
+                "| {} | {:02}:{:02}–{:02}:{:02} | {code} | {:.2} | {description} |\n",
+                entry.start_at.date_naive(),
+                start_time.hour(),
+                start_time.minute(),
+                end_time.hour(),
+                end_time.minute(),
+                hours(entry.duration_minutes)
+            ));
         }
     }
     output
 }
 
+fn hours(minutes: i64) -> f64 {
+    minutes as f64 / 60.0
+}
+
+fn escape_table_cell(value: &str) -> String {
+    value.replace('|', "\\|").replace(['\r', '\n'], " ")
+}
+
 pub fn save_digest(
-    paths: &Paths,
+    output_dir: &Path,
     config: &Config,
     entries: &[Entry],
     period: PeriodKind,
@@ -110,9 +199,20 @@ pub fn save_digest(
     let text = render_digest(config, entries, period, anchor, project);
     let period_name = period_name(period);
     let project_suffix = project.map_or_else(String::new, |code| format!("-{code}"));
-    let path = paths
-        .digests
-        .join(format!("{period_name}-{anchor}{project_suffix}.md"));
+    let path = output_dir.join(format!("{period_name}-{anchor}{project_suffix}.md"));
+    write_atomic(&path, text.as_bytes())?;
+    Ok((path, text))
+}
+
+pub fn save_ranged_digest(
+    output_dir: &Path,
+    config: &Config,
+    entries: &[Entry],
+    start: NaiveDate,
+    end: NaiveDate,
+) -> Result<(PathBuf, String)> {
+    let text = render_ranged_digest(config, entries, start, end, None);
+    let path = output_dir.join(format!("range-{start}-to-{end}.md"));
     write_atomic(&path, text.as_bytes())?;
     Ok((path, text))
 }
@@ -151,7 +251,7 @@ pub fn save_translation_prompt(
             prompt.push_str(&format!("- {} | {}\n", entry.id, entry.description));
         }
     }
-    let path = output_dir.join(format!("{}-{anchor}.md", period_name(period)));
+    let path = output_dir.join(format!("translate-{}-{anchor}.md", period_name(period)));
     write_atomic(&path, prompt.as_bytes())?;
     Ok(path)
 }
@@ -206,8 +306,8 @@ mod tests {
             NaiveDate::from_ymd_opt(2026, 8, 1).unwrap(),
             None,
         );
-        assert!(digest.contains("**Worked:** 1h 00m (1.00 h)"));
-        assert!(digest.contains("**Breaks:** 1h 00m (1.00 h)"));
+        assert!(digest.contains("| Worked | 1.00 | 1h 00m (1.00 h) |"));
+        assert!(digest.contains("| Breaks | 1.00 | 1h 00m (1.00 h) |"));
     }
 
     #[test]
@@ -234,5 +334,42 @@ mod tests {
         assert!(!digest.contains("B task"));
         assert!(!digest.contains("BREAK"));
         assert!(!digest.contains("**Breaks:**"));
+    }
+
+    #[test]
+    fn weekly_digest_has_daily_project_hours_table() {
+        let mut config = config();
+        config.project_codes.push("B".into());
+        let monday = DateTime::parse_from_rfc3339("2026-07-27T09:00:00+09:00").unwrap();
+        let tuesday = DateTime::parse_from_rfc3339("2026-07-28T09:00:00+09:00").unwrap();
+        let entries = vec![
+            Entry::new_work(
+                "1".into(),
+                monday,
+                monday + Duration::minutes(90),
+                "A".into(),
+                "A task".into(),
+            ),
+            Entry::new_work(
+                "2".into(),
+                tuesday,
+                tuesday + Duration::minutes(30),
+                "B".into(),
+                "B task".into(),
+            ),
+        ];
+
+        let digest = render_digest(
+            &config,
+            &entries,
+            PeriodKind::Week,
+            NaiveDate::from_ymd_opt(2026, 8, 1).unwrap(),
+            None,
+        );
+
+        assert!(digest.contains("| Date | A | B |"));
+        assert!(digest.contains("| 2026-07-27 | 1.50 | 0.00 |"));
+        assert!(digest.contains("| 2026-07-28 | 0.00 | 0.50 |"));
+        assert!(digest.contains("| 2026-08-02 | 0.00 | 0.00 |"));
     }
 }
